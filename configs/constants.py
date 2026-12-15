@@ -1,6 +1,6 @@
 """Single source of truth for global constants, naming contracts, and schemas.
 
-Strictly follows 《实验规范与变量约定_v2.md》.
+Strictly follows 《实验规范与变量约定_v2.md》（v2.1 审阅修订版）.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ UNET_PAD_PX: int = 8
 UNET_PATCH_SIZE: int = 32
 UNET_CENTER_SIZE: int = 16
 UNET_STRIDE: int = 16
+UNET_BASE_CH: int = 16  # Strictly < 400k params across all S1/S3 groups (243.7k - 271.6k)
 UNET_PATCH_MIN_VALID: float = 0.20
 
 
@@ -33,6 +34,8 @@ class RegionSpec:
     roi_rows: tuple[int, int]
     roi_cols: tuple[int, int]
     roi_shape: tuple[int, int]
+    strict_center_rows: tuple[int, int]
+    strict_center_cols: tuple[int, int]
     canvas_rows: tuple[int, int]
     canvas_cols: tuple[int, int]
     canvas_shape: tuple[int, int]
@@ -46,6 +49,8 @@ REGIONS: dict[str, RegionSpec] = {
         roi_rows=(79, 118),
         roi_cols=(152, 282),
         roi_shape=(39, 130),
+        strict_center_rows=(79, 117),
+        strict_center_cols=(153, 281),
         canvas_rows=(71, 126),
         canvas_cols=(144, 290),
         canvas_shape=(55, 146),
@@ -57,6 +62,8 @@ REGIONS: dict[str, RegionSpec] = {
         roi_rows=(241, 327),
         roi_cols=(781, 898),
         roi_shape=(86, 117),
+        strict_center_rows=(242, 327),
+        strict_center_cols=(782, 897),
         canvas_rows=(233, 335),
         canvas_cols=(773, 906),
         canvas_shape=(102, 133),
@@ -68,6 +75,8 @@ REGIONS: dict[str, RegionSpec] = {
         roi_rows=(79, 141),
         roi_cols=(755, 812),
         roi_shape=(62, 57),
+        strict_center_rows=(79, 140),
+        strict_center_cols=(755, 811),
         canvas_rows=(71, 149),
         canvas_cols=(747, 820),
         canvas_shape=(78, 73),
@@ -75,7 +84,7 @@ REGIONS: dict[str, RegionSpec] = {
 }
 
 # =========================================================================
-# 2. 时间范围、划分与窗口常量
+# 2. 时间范围、划分、延迟与窗口常量
 # =========================================================================
 DATE_START: str = "2018-08-01"
 DATE_END: str = "2026-08-01"
@@ -86,12 +95,28 @@ VAL_END: str = "2024-07-31"
 TEST_START: str = "2024-08-01"
 TEST_END: str = "2026-08-01"
 
+# CYGNSS L3 v3.2 SMAP calibration period ends 2023-11-15 (107d overlap with VAL, 0d with TEST)
+CYGNSS_CALIB_END: str = "2023-11-15"
+VAL_ISOLATED_START_BY_HIST: dict[int, str] = {
+    7: "2023-11-29",
+    14: "2023-12-06",
+    30: "2023-12-22",
+}
+VAL_ISOLATED_UNIFIED_START: str = "2023-12-22"
+
 HIST_LEN: int = 14
 HIST_LEN_SWEEP: tuple[int, ...] = (7, 14, 30)
 LEADS_S1: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7)
 LEADS_S1_REPORT: tuple[int, ...] = (1, 2, 3, 5, 7)
 LEADS_S23: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+
 ERA5_LATENCY_DAYS: int = 5
+NWP_INIT_UTC_HOUR: int = 12  # Prior-day 12:00 UTC cycle available before (t_0 + 1) 00:00 UTC release
+NWP_FUT_MAX_STEP_H: int = 252  # Covers full 10 UTC days [t_0+1 .. t_0+10] from t_0 12:00 UTC
+NWP_HIST_MAX_STEP_H: int = 132  # Covers [t_0-4 .. t_0] from (t_0-5) 12:00 UTC
+LATENCY_GRID_CYGNSS: tuple[int, ...] = (0, 1, 2, 3, 5, 7)
+LATENCY_GRID_SMAP: tuple[int, ...] = (0, 1, 2)
+
 SMAP_OUTAGE_RANGES: tuple[tuple[str, str], ...] = (
     ("2019-06-19", "2019-07-23"),
     ("2022-08-06", "2022-09-20"),
@@ -111,17 +136,23 @@ SAT_MAX_AGE_DAYS: int = 7
 
 LAND_FRAC_MIN: float = 0.50
 CYGNSS_VALID_RATE_MIN: float = 0.15
+SITE_DAILY_MIN_HOURS: int = 18
+SITE_MIN_TRAIN_YEARS: int = 3
 SITE_TEST_VALID_RATE_MIN: float = 0.70
+SITE_MIN_PAIRED_DAYS: int = 180
 SOIL_TEMP_MIN_C: float = 0.0
 
 DRY_QUANTILE: float = 0.20
 WET_QUANTILE: float = 0.80
 HEAVY_RAIN_MM: float = 15.0
+DRYDOWN_MAX_FUT_RAIN_MM: float = 2.0
 IRRIG_FRAC_THRESH: float = 0.20
+CROPLAND_FRAC_MIN: float = 0.50
 SIG_DELTA_THRESH: float = 0.50
 
 QUANTILES: tuple[float, ...] = (0.05, 0.10, 0.20, 0.50, 0.80, 0.90, 0.95)
 BOOTSTRAP_BLOCK_DAYS: int = 14
+BOOTSTRAP_BLOCK_DAYS_ROOT: int = 28
 BOOTSTRAP_N: int = 1000
 CI_ALPHA: float = 0.05
 
@@ -193,6 +224,12 @@ MET_S3_FEATURE_NAMES: tuple[str, ...] = (
     "nwp_log_tp_3x3_z",
 )
 
+DECODER_TIME_FEATURE_NAMES: tuple[str, ...] = (
+    "lead_norm",
+    "fut_doy_sin",
+    "fut_doy_cos",
+)
+
 BG_S3_FEATURE_NAMES: tuple[str, ...] = (
     "bg_era5_z_surf",
     "bg_era5_z_shal",
@@ -200,13 +237,16 @@ BG_S3_FEATURE_NAMES: tuple[str, ...] = (
 )
 
 STATIC_META_MASK_VARS: tuple[str, ...] = (
+    "regional_land_mask",
     "valid_land_mask",
+    "strict_center_mask",
     "roi_mask",
     "land_frac",
     "cyg_valid_rate",
     "smm_tau_surf",
     "smm_tau_shal",
     "irrig_frac",
+    "cropland_frac",
     "elev_std_bin",
     "vod_q_bin",
     "smm_q_bin",
@@ -230,14 +270,27 @@ TRAIN_MAX_SAMPLES_PER_EPOCH: int = 500_000
 
 VALID_EXPS: tuple[str, ...] = ("e1", "e2", "e3", "e4", "e5")
 VALID_STAGES: tuple[str, ...] = ("s1", "s2", "s3")
-VALID_GROUPS_S12: tuple[str, ...] = (
+VALID_GROUPS_BASELINES: tuple[str, ...] = (
+    "b0_clim",
+    "b1_persist_anom",
+    "b1_persist_phys",
+    "b2_lin_decay",
+    "b2_ar1",
+    "b3_latest_cyg",
+    "b3_latest_smap",
     "g0_lead0_cyg",
     "g0_lead0_smap",
+)
+VALID_GROUPS_S12: tuple[str, ...] = (
     "g1_cyg",
     "g2_smap",
     "g3_amsr2",
     "g4_cyg_smap",
     "g_nosat",
+    "e3a_smap_nofut",
+    "e3b_dual_nofut",
+    "e3s1_histmet_only",
+    "e3s2_histmet_cyg",
 )
 VALID_GROUPS_S3: tuple[str, ...] = (
     "rt0_nosat",
@@ -245,31 +298,49 @@ VALID_GROUPS_S3: tuple[str, ...] = (
     "rt2_cyg",
     "rt3_cyg_smap",
 )
-VALID_GROUPS: tuple[str, ...] = VALID_GROUPS_S12 + VALID_GROUPS_S3
+VALID_GROUPS_CF5B: tuple[str, ...] = (
+    "cf5b_cyg_2d",
+    "cf5b_cyg_3d",
+    "cf5b_cyg_latest_match",
+)
+VALID_GROUPS: tuple[str, ...] = (
+    VALID_GROUPS_BASELINES + VALID_GROUPS_S12 + VALID_GROUPS_S3 + VALID_GROUPS_CF5B
+)
+
 VALID_TARGETS: tuple[str, ...] = ("era5", "smapl4")
 VALID_DEPTHS: tuple[str, ...] = ("surf", "shal", "root")
-VALID_OBJS: tuple[str, ...] = ("dy", "y", "y0")
+VALID_TARGET_DEPTHS: dict[str, tuple[str, ...]] = {
+    "era5": ("surf", "shal", "root"),
+    "smapl4": ("surf", "root"),  # SPL4SMGP v8 has sm_surface, sm_rootzone, sm_profile; no 7-28 cm shallow layer
+}
+VALID_OBJS: tuple[str, ...] = ("y", "dy", "dy_phys", "y0")
 VALID_MODELS: tuple[str, ...] = (
+    "baseline",
     "lgbm",
     "lstm",
     "encdec_lstm",
     "unet",
     "ealstm",
     "ealstm_q",
+    "encdec_ealstm",
+    "encdec_ealstm_q",
     "grud",
 )
 
 SLICE_KEYS: dict[str, tuple[str, ...]] = {
     "all": ("all",),
-    "smap_age": ("age_0", "age_1", "age_ge2_cyg0"),
-    "post_storm": ("rain48h_gt15", "non_storm"),
-    "delta_mag": ("top20_jump", "bot80_calm"),
+    "eval_scope": ("regional_all", "cyg_valid_common", "both_valid_today", "strict_center"),
+    "smap_age": ("age_0_cyg0", "age_1_cyg0", "age_ge2_cyg0"),
+    "post_storm": ("rain48h_max_gt15", "rain48h_drydown_diag", "non_storm"),
+    "delta_mag": ("top20_phys_jump", "bot80_phys_calm", "top20_anom_jump", "bot80_anom_calm"),
     "smm_q": ("q1_short", "q2", "q3", "q4_long"),
     "vod_q": ("q1_low", "q2", "q3", "q4_high"),
     "elev_std_bin": ("flat", "hilly", "mountain"),
-    "irrig": ("irrig_gt20", "rainfed"),
+    "irrig_crop": ("crop_irrig_gt20", "crop_irrig_le20"),
     "nwp_rain_err_q": ("q1_small", "q2", "q3", "q4_large"),
+    "nwp_precip_diag": ("hist_nwp_precip", "hist_era5_precip_swap"),
     "cf_mode": ("cf0_orig", "cf1_smap_freq", "cf2_no_age", "cf3_shuffle"),
+    "cf_retrain_mode": ("orig", "sub_2d", "sub_3d", "latest_matched_sparse"),
 }
 
 METRICS_GRID_COLUMNS: tuple[str, ...] = (
@@ -280,15 +351,24 @@ METRICS_GRID_COLUMNS: tuple[str, ...] = (
 
 METRICS_SITE_COLUMNS: tuple[str, ...] = (
     "run_id", "region", "exp", "stage", "group", "depth", "obj", "model",
-    "seed", "network", "station_id", "roi_r", "roi_c", "lead", "slice_type",
-    "slice_val", "acc", "spearman", "r_delta", "dir_hit_all", "dir_hit_sig",
-    "ubrmse", "roc_auc_dry", "csi_dry", "n_valid_days",
+    "seed", "network", "station_id", "root_depth_class", "roi_r", "roi_c",
+    "lead", "slice_type", "slice_val", "acc", "spearman", "mae_state",
+    "mae_phys_delta", "r_delta", "dir_hit_phys_sig", "ubrmse",
+    "roc_auc_dry", "csi_dry", "tpr_dry", "n_valid_days",
+)
+
+METRICS_PIXEL_SITE_COLUMNS: tuple[str, ...] = (
+    "run_id", "region", "exp", "stage", "group", "depth", "obj", "model",
+    "seed", "network", "pixel_site_id", "root_depth_class", "roi_r", "roi_c",
+    "n_stations_in_pixel", "lead", "slice_type", "slice_val", "acc",
+    "spearman", "mae_state", "mae_phys_delta", "r_delta", "dir_hit_phys_sig",
+    "ubrmse", "roc_auc_dry", "csi_dry", "tpr_dry", "n_valid_days",
 )
 
 PAIRWISE_SIG_COLUMNS: tuple[str, ...] = (
     "region", "exp", "stage", "depth", "obj", "model", "lead", "slice_type",
     "slice_val", "group_a", "group_b", "metric", "diff_a_minus_b", "ci_lo",
-    "ci_hi", "p_value", "significant_05", "test_method",
+    "ci_hi", "p_value", "p_fdr", "significant_05", "test_method",
 )
 
 
@@ -316,6 +396,11 @@ def build_run_id(
         raise ValueError(f"Invalid target: {target!r}")
     if depth not in VALID_DEPTHS:
         raise ValueError(f"Invalid depth: {depth!r}")
+    if depth not in VALID_TARGET_DEPTHS[target]:
+        raise ValueError(
+            f"Unsupported (target={target!r}, depth={depth!r}); "
+            f"allowed depths for {target!r}: {VALID_TARGET_DEPTHS[target]}"
+        )
     if obj not in VALID_OBJS:
         raise ValueError(f"Invalid obj: {obj!r}")
     if model not in VALID_MODELS:

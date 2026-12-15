@@ -1,4 +1,7 @@
-"""Entity-Aware LSTM (EA-LSTM) with optional multi-quantile probabilistic head (Pinball / CRPS)."""
+"""Entity-Aware LSTM (EA-LSTM) for Stage 1 and Encoder-Decoder EA-LSTM for Stage 2/3.
+
+Supports both deterministic `(B, T_out)` and 7-quantile `(B, T_out, 7)` probabilistic heads.
+"""
 
 from __future__ import annotations
 
@@ -31,7 +34,7 @@ class EALSTMCell(nn.Module):
 
 
 class EALSTMForecaster(nn.Module):
-    """Upgrade model supporting both deterministic `(B, T_out)` and 7-quantile `(B, T_out, 7)` heads."""
+    """Stage 1 direct multi-step EA-LSTM supporting deterministic and 7-quantile heads."""
 
     def __init__(
         self,
@@ -64,3 +67,62 @@ class EALSTMForecaster(nn.Module):
         if self.probabilistic:
             return out.view(batch, self.t_out, len(self.quantiles))
         return out
+
+
+class EncDecEALSTMForecaster(nn.Module):
+    """Stage 2/3 Encoder-Decoder EA-LSTM reading daily future forcing + decoder time encoding.
+
+    Inputs:
+        x_hist  : (B, T_in, C_hist)
+        x_fut   : (B, T_out, C_fut)  # meteorology slots + 3 decoder lead/DOY channels
+        x_static: (B, C_static)      # 9 (Stage 2) or 12 (Stage 3 with bg_delayed)
+    Output:
+        Deterministic: (B, T_out)
+        Probabilistic: (B, T_out, len(quantiles))
+    """
+
+    def __init__(
+        self,
+        c_hist: int,
+        c_fut: int,
+        c_static: int,
+        hidden_size: int = 128,
+        dropout: float = 0.2,
+        probabilistic: bool = False,
+        quantiles: tuple[float, ...] = QUANTILES,
+    ) -> None:
+        super().__init__()
+        self.probabilistic = probabilistic
+        self.quantiles = quantiles
+        self.enc_cell = EALSTMCell(c_hist, c_static, hidden_size)
+        self.dec_cell = EALSTMCell(c_fut, c_static, hidden_size)
+        self.drop = nn.Dropout(dropout)
+        out_dim = len(quantiles) if probabilistic else 1
+        self.head = nn.Linear(hidden_size, out_dim)
+
+    def forward(
+        self,
+        x_hist: torch.Tensor,
+        x_fut: torch.Tensor,
+        x_static: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, t_in, _ = x_hist.shape
+        t_out = x_fut.shape[1]
+        device = x_hist.device
+
+        h = torch.zeros(batch, self.enc_cell.hidden_size, device=device)
+        c = torch.zeros(batch, self.enc_cell.hidden_size, device=device)
+        i_enc = torch.sigmoid(self.enc_cell.static_input_gate(x_static))
+        for t in range(t_in):
+            h, c = self.enc_cell(x_hist[:, t, :], i_enc, h, c)
+
+        i_dec = torch.sigmoid(self.dec_cell.static_input_gate(x_static))
+        step_outs: list[torch.Tensor] = []
+        for tau in range(t_out):
+            h, c = self.dec_cell(x_fut[:, tau, :], i_dec, h, c)
+            step_outs.append(self.head(self.drop(h)))
+
+        stacked = torch.stack(step_outs, dim=1)  # (B, T_out, Q or 1)
+        if self.probabilistic:
+            return stacked
+        return stacked.squeeze(-1)

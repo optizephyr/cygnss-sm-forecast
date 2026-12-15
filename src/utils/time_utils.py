@@ -1,6 +1,6 @@
-"""Unified UTC calendar axis, causal sample indexing, and leap-day DOY mapping.
+"""Unified UTC calendar axis, causal sample indexing, validation isolation, and leap-day DOY mapping.
 
-Strictly follows 《实验规范与变量约定_v2.md》 Section 二.
+Strictly follows 《实验规范与变量约定_v2.md》（v2.1 审阅修订版） Section 二.
 """
 
 from __future__ import annotations
@@ -11,10 +11,15 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 from configs.constants import (
+    CYGNSS_CALIB_END,
     DATE_END,
     DATE_START,
     ERA5_LATENCY_DAYS,
     HIST_LEN,
+    NWP_FUT_MAX_STEP_H,
+    NWP_HIST_MAX_STEP_H,
+    NWP_INIT_UTC_HOUR,
+    SAT_MAX_AGE_DAYS,
     TEST_END,
     TEST_START,
     TRAIN_END,
@@ -65,9 +70,31 @@ def doy_sin_cos(d: str | date) -> tuple[float, float]:
     return math.sin(angle), math.cos(angle)
 
 
+def val_isolated_start_date(
+    hist_len: int = HIST_LEN,
+    max_age_days: int = SAT_MAX_AGE_DAYS,
+    calib_end: str | date = CYGNSS_CALIB_END,
+) -> date:
+    """Earliest validation ref_date whose hist window & forward-fill use zero obs <= calib_end.
+
+    For ref_date t_0, hist_dates[0] = t_0 - (hist_len - 1), and causal forward-fill can reach back
+    `max_age_days` before hist_dates[0]. Requiring (t_0 - (hist_len - 1) - max_age_days) >= calib_end + 1
+    yields t_0 >= calib_end + hist_len + max_age_days:
+      - hist_len=7,  max_age=7 -> 2023-11-29
+      - hist_len=14, max_age=7 -> 2023-12-06
+      - hist_len=30, max_age=7 -> 2023-12-22
+    """
+    return parse_date(calib_end) + timedelta(days=hist_len + max_age_days)
+
+
 @dataclass(frozen=True)
 class SampleDates:
-    """Exact causal date bundle keyed by reference observation day t_0."""
+    """Exact causal date bundle keyed by reference observation day t_0.
+
+    Release time is (t_0 + 1) 00:00 UTC. To satisfy `available_time <= release_time` while preserving
+    full UTC calendar target days [t_0 + 1 .. t_0 + max_lead], operational NWP uses the prior-day
+    12:00 UTC initialization cycle (t_0 12:00 UTC, steps 12..252h for 10 days).
+    """
 
     ref_date: date
     hist_dates: tuple[date, ...]
@@ -75,6 +102,9 @@ class SampleDates:
     bg_date: date
     nwp_hist_init_date: date
     nwp_fut_init_date: date
+    nwp_init_utc_hour: int = NWP_INIT_UTC_HOUR
+    nwp_hist_max_step_h: int = NWP_HIST_MAX_STEP_H
+    nwp_fut_max_step_h: int = NWP_FUT_MAX_STEP_H
 
 
 def build_sample_dates(
@@ -82,14 +112,24 @@ def build_sample_dates(
     hist_len: int = HIST_LEN,
     max_lead: int = 7,
     latency_days: int = ERA5_LATENCY_DAYS,
+    nwp_init_utc_hour: int = NWP_INIT_UTC_HOUR,
 ) -> SampleDates:
     """Construct strictly causal date slices for a single ref_date (t_0)."""
+    if nwp_init_utc_hour not in (0, 12):
+        raise ValueError(f"Unsupported nwp_init_utc_hour={nwp_init_utc_hour}; expected 0 or 12.")
     t0 = parse_date(ref_date)
     hist_dates = tuple(t0 - timedelta(days=hist_len - 1 - i) for i in range(hist_len))
     target_dates = tuple(t0 + timedelta(days=lead) for lead in range(1, max_lead + 1))
     bg_date = t0 - timedelta(days=latency_days)
-    nwp_hist_init_date = t0 - timedelta(days=latency_days - 1)  # (t_0 - 4) 00:00 UTC -> leads 1..5
-    nwp_fut_init_date = t0 + timedelta(days=1)  # (t_0 + 1) 00:00 UTC -> leads 1..10
+
+    # Prior-day 12:00 UTC run (t_0 12Z) reaches 12 + 24*max_lead hours (252h for 10d).
+    # Prior-day 00:00 UTC run (t_0 00Z) reaches 24 + 24*max_lead hours (264h for 10d).
+    offset_h = 24 - nwp_init_utc_hour
+    nwp_fut_init_date = t0
+    nwp_hist_init_date = t0 - timedelta(days=latency_days)
+    nwp_fut_max_step_h = offset_h + 24 * max_lead
+    nwp_hist_max_step_h = offset_h + 24 * latency_days
+
     return SampleDates(
         ref_date=t0,
         hist_dates=hist_dates,
@@ -97,6 +137,9 @@ def build_sample_dates(
         bg_date=bg_date,
         nwp_hist_init_date=nwp_hist_init_date,
         nwp_fut_init_date=nwp_fut_init_date,
+        nwp_init_utc_hour=nwp_init_utc_hour,
+        nwp_hist_max_step_h=nwp_hist_max_step_h,
+        nwp_fut_max_step_h=nwp_fut_max_step_h,
     )
 
 
@@ -105,12 +148,14 @@ def build_valid_ref_dates(
     max_lead: int,
     hist_len: int = HIST_LEN,
     exclude_outage_ranges: tuple[tuple[str, str], ...] = (),
+    min_ref_date: str | date | None = None,
 ) -> list[date]:
     """Generate valid ref_date list respecting split boundaries and causal lookback rules.
 
     - train: hist_dates[0] >= TRAIN_START AND ref_date + max_lead <= TRAIN_END
     - val / test: ref_date >= split_start (causal lookback allowed) AND ref_date + max_lead <= split_end
-    - Optional outage filter removes ref_dates whose hist window falls completely inside an outage > 7d.
+    - Optional `min_ref_date` supports calibration-isolated validation selection (e.g., 2023-12-22).
+    - Optional outage filter removes ref_dates whose hist window overlaps >7 days of a known long outage.
     """
     bounds = {
         "train": (parse_date(TRAIN_START), parse_date(TRAIN_END)),
@@ -123,11 +168,14 @@ def build_valid_ref_dates(
 
     split_start, split_end = bounds[split]
     global_start = parse_date(DATE_START)
+    min_dt = parse_date(min_ref_date) if min_ref_date is not None else None
 
     parsed_outages = [(parse_date(s), parse_date(e)) for s, e in exclude_outage_ranges]
     valid: list[date] = []
 
     for t0 in date_range(split_start, split_end):
+        if min_dt is not None and t0 < min_dt:
+            continue
         hist_start = t0 - timedelta(days=hist_len - 1)
         last_target = t0 + timedelta(days=max_lead)
 

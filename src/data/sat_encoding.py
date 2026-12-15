@@ -1,16 +1,16 @@
-"""Strict causal 5-channel satellite swath-gap encoding.
+"""Strict causal 5-channel satellite swath-gap encoding and fixed-calendar latency masking.
 
 Fixed channel order per satellite ({sat} in {cyg, smap, amsr2}):
-  0. {sat}_val            : standardized anomaly with causal forward-fill (>7d -> 0.0)
+  0. {sat}_val            : standardized anomaly with causal forward-fill (>max_age -> 0.0)
   1. {sat}_mask           : 1.0 if valid observation today else 0.0
-  2. {sat}_age            : min(days_since_last_obs, 7) / 7.0 in [0.0, 1.0]
-  3. {sat}_val_3x3        : 3x3 valid land nanmean (causal forward-fill, >7d -> 0.0)
+  2. {sat}_age            : min(days_since_last_obs, max_age) / max_age in [0.0, 1.0]
+  3. {sat}_val_3x3        : 3x3 valid land nanmean (causal forward-fill, >max_age -> 0.0)
   4. {sat}_valid_frac_3x3 : (# valid obs in 3x3) / (# valid_land_mask pixels in 3x3)
 """
 
 from __future__ import annotations
 
-from configs.constants import SAT_MAX_AGE_DAYS
+from configs.constants import HIST_LEN, SAT_MAX_AGE_DAYS
 
 
 def encode_satellite_5ch(
@@ -77,3 +77,52 @@ def encode_satellite_5ch(
         frac3_ch[t] = np.where(land_3x3_count > 0.0, cnt3 / np.maximum(land_3x3_count, 1.0), 0.0)
 
     return np.stack([val_ch, mask_ch, age_ch, val3_ch, frac3_ch], axis=1).astype(np.float32)
+
+
+def mask_for_release_latency(
+    z_anom_full,
+    ref_idx: int,
+    latency_days: int,
+    hist_len: int = HIST_LEN,
+    max_age_days: int = SAT_MAX_AGE_DAYS,
+):
+    """Extract lookback slice for ref_idx on a FIXED calendar axis, masking days > ref_idx - latency_days.
+
+    Unlike shifting the history window backward (which would falsely display age=0 at the final step),
+    this preserves exact alignment with meteorology on [ref_idx - hist_len + 1 .. ref_idx] while setting
+    not-yet-available satellite observations to NaN so age increases naturally through the latency gap.
+    """
+    import numpy as np
+
+    if latency_days < 0:
+        raise ValueError(f"latency_days must be >= 0, got {latency_days}")
+    arr = np.asarray(z_anom_full, dtype=np.float32)
+    if ref_idx < hist_len - 1 or ref_idx >= arr.shape[0]:
+        raise ValueError(f"ref_idx={ref_idx} out of valid range [{hist_len - 1}, {arr.shape[0] - 1}]")
+
+    lookback_start = max(0, ref_idx - (hist_len - 1) - max_age_days - latency_days)
+    sub = np.array(arr[lookback_start : ref_idx + 1], copy=True)
+    if latency_days > 0:
+        cutoff_local = max(0, sub.shape[0] - latency_days)
+        sub[cutoff_local:] = np.nan
+    return sub
+
+
+def encode_window_with_latency(
+    z_anom_full,
+    valid_land_mask,
+    ref_idx: int,
+    latency_days: int = 0,
+    hist_len: int = HIST_LEN,
+    max_age_days: int = SAT_MAX_AGE_DAYS,
+):
+    """Encode a single sample's fixed-calendar `(hist_len, 5, H, W)` tensor under assumed satellite latency."""
+    sub = mask_for_release_latency(
+        z_anom_full,
+        ref_idx=ref_idx,
+        latency_days=latency_days,
+        hist_len=hist_len,
+        max_age_days=max_age_days,
+    )
+    enc = encode_satellite_5ch(sub, valid_land_mask, max_age_days=max_age_days)
+    return enc[-hist_len:]
