@@ -1,0 +1,14 @@
+# Conda / Mamba 环境备份（适用于未安装 uv 的 HPC / Linux GPU 服务器）
+# 使用方式：
+#   conda env create -f environment.yml && conda activate cygnss-sm
+#   或优先使用 uv：bash scripts/bootstrap_env.sh
+name: cygnss-sm
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - gdal
+  - eccodes
+  - pip:
+      - -e .[download,dev]

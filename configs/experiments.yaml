@@ -1,0 +1,90 @@
+# 实验 1-5 批处理配置清单（严格对齐《实验设计_v2_36km.md》与《实验规范与变量约定_v2.md》）
+project:
+  name: cygnss_36km_sm_forecast
+  version: "2.0"
+  default_seed: 42
+  multi_seeds: [42, 1024, 2026]
+
+batches:
+  batch_1_mvp:
+    description: "R1 美南 MVP 闭环：实验 1、2、3、5 + 地面探针盲测"
+    regions: [r1_us]
+    experiments: [e1, e2, e3, e5]
+    models: [lgbm, lstm, encdec_lstm]
+  batch_2_operational_upgrade:
+    description: "R1 美南业务扩展：SMAP L4 + 实验 4 + U-Net + EA-LSTM 概率头"
+    regions: [r1_us]
+    experiments: [e1, e3, e4]
+    models: [unet, ealstm, ealstm_q]
+  batch_3_cross_region:
+    description: "R2 澳大利亚（配 OzNet）与 R3 中国中东部/华南横向扩展"
+    regions: [r2_au, r3_cn]
+    experiments: [e1, e2, e3, e4, e5]
+    models: [lgbm, lstm, encdec_lstm, unet, ealstm, ealstm_q]
+
+experiments:
+  e1:
+    stage: s1
+    description: "阶段一：无未来气象多星独立预测与跨层对照（Day 1-7）"
+    hist_len: 14
+    leads: [1, 2, 3, 4, 5, 6, 7]
+    report_leads: [1, 2, 3, 5, 7]
+    targets: [era5, smapl4]
+    depths: [surf, shal, root]
+    objectives: [dy, y, y0]
+    groups:
+      - g0_lead0_cyg
+      - g0_lead0_smap
+      - g1_cyg
+      - g2_smap
+      - g3_amsr2
+      - g4_cyg_smap
+    models: [lgbm, lstm, unet]
+
+  e2:
+    stage: s1
+    description: "重访盲期与强降水后退水条件分层检验（复用 e1 & e3 测试输出，0 额外训练）"
+    reuse_from: [e1, e3]
+    groups: [g1_cyg, g2_smap, g4_cyg_smap]
+    slices: [smap_age, post_storm, delta_mag]
+
+  e3:
+    stage: s2
+    description: "阶段二：理想未来气象增益与四维空间物理梯度图谱（Day 1-10）"
+    hist_len: 14
+    leads: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    targets: [era5, smapl4]
+    depths: [surf, shal, root]
+    objectives: [dy, y]
+    groups:
+      - g_nosat
+      - g1_cyg
+      - g2_smap
+      - g3_amsr2
+      - g4_cyg_smap
+    models: [lgbm, encdec_lstm, ealstm, ealstm_q]
+    slices: [all, smm_q, vod_q, elev_std_bin, irrig]
+
+  e4:
+    stage: s3
+    description: "阶段三：5天延迟业务场景与模式降水报错纠偏（外部 TIGGE / GFS，Day 1-10）"
+    hist_len: 14
+    era5_latency_days: 5
+    leads: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    targets: [era5]
+    depths: [surf, shal, root]
+    objectives: [dy, y]
+    groups:
+      - rt0_nosat
+      - rt1_smap
+      - rt2_cyg
+      - rt3_cyg_smap
+    models: [lgbm, encdec_lstm, unet, ealstm, ealstm_q]
+    slices: [all, nwp_rain_err_q]
+
+  e5:
+    stage: s1
+    description: "反事实时间动态消融检验（冻结 e1 & e3 CYGNSS 模型，0 重训）"
+    freeze_from: [e1, e3]
+    source_group: g1_cyg
+    cf_modes: [cf0_orig, cf1_smap_freq, cf2_no_age, cf3_shuffle]

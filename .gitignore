@@ -1,0 +1,59 @@
+# Python / virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Secrets & machine-specific config
+.env
+.env.local
+.netrc
+.cdsapirc
+.ecmwfapirc
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Heavy data & outputs (preserve directory tree via .gitkeep)
+data/raw/**
+!data/raw/**/
+!data/raw/**/.gitkeep
+data/weights/**
+!data/weights/.gitkeep
+data/processed/**
+!data/processed/.gitkeep
+data/stats/**
+!data/stats/.gitkeep
+data/insitu/**
+!data/insitu/.gitkeep
+outputs/runs/**
+!outputs/runs/.gitkeep
+outputs/eval/**
+!outputs/eval/.gitkeep
+
+# Catch stray large scientific / model artifacts anywhere
+*.tif
+*.tiff
+*.nc
+*.nc4
+*.h5
+*.he5
+*.grib
+*.grib2
+*.npz
+*.parquet
+*.zarr/
+*.pt
+*.pth
+*.ckpt
+*.onnx
