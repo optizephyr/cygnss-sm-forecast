@@ -1,11 +1,27 @@
 // =========================================================================
-// 脚本 3：SMAP L4 (SPL4SMGP v8) 逐日表层与根区土壤湿度导出
-// 严格对应《实验规范与变量约定_v2.md》
+// 脚本 3：SMAP L4 (SPL4SMGP v8) 逐日表层与根区土壤湿度导出（方案 B：GEE 面积加权保守聚合）
+// 严格对应《实验规范与变量约定_v2.md》（v2.1 审阅与 GEE 实测修订版）
+//
+// 口径说明：
+//   - GEE 托管的 `NASA/SMAP/SPL4SMGP/008` 已在入库前经 GDAL 重投影为 `~10.59 km EPSG:4326`，
+//     因此本脚本执行的是面积加权保守聚合（方案 B）。
+//   - 若需严格原生 9 km EASE-Grid 2.0 精确 4x4 嵌套块均值（方案 A），请通过 NASA Harmony/OPeNDAP
+//     裁剪下载原生 HDF5 并使用本地 `src/data/smap_l4_native.py` 聚合。
+//
+// 实测修订要点：
+//   1. 严格校验每日无重复 8 个 3h 时次（01:30..22:30 UTC；GEE 实测 2018-08-01..2026-08-01 全部
+//      2,923 天精确为 23,384 景、0 缺失天）。
+//   2. 逐 3h 景在求日均前独立质控至工程体积含水率上限 [0.0, 1.0] m³/m³（保留真实文件 >0.90 输出供敏感性分析），并要求逐像元、逐波段有效步数 == 8。
+//   3. 表层 (`sm_surface`) 与根区 (`sm_rootzone`) 各自独立计算 36 km 有效覆盖率（>= 50%）。
+//   4. 显式导出缺失值 `noData = -9999` + `.toFloat()`。
 // =========================================================================
 
 var REGION_ID = 'r1_us'; // 可切换: 'r1_us' | 'r2_au' | 'r3_cn'
 
-// GEE GeoTools 后端无法解析简写 'EPSG:6933'，须使用实测通过的等价 OGC WKT（精确对应 EPSG:6933）
+var NO_DATA = -9999.0;
+var SM_SMAPL4_MAX = 1.0; // 工程上限（保留真实输出中 >0.90 的高含水像元，入库端记录 >0.90 标志供敏感性分析）
+
+// GEE GeoTools 后端无法解析简写 'EPSG:6933'，使用实测等价的 OGC WKT（精确对应 EPSG:6933）
 var CRS_GRID =
   'PROJCS["WGS 84 / NSIDC EASE-Grid 2.0 Global",' +
   'GEOGCS["WGS 84",DATUM["WGS_1984",' +
@@ -81,8 +97,23 @@ var smapL4Proj = ee.Image(smapL4Col.filterDate(TRAIN_START, '2018-08-05').first(
   .projection();
 
 print('[cygnss_03_smap_l4] Region:', spec.id, 'Expected (H x W):', spec.height, 'x', spec.width);
-print('SMAP L4 latest available date:',
-  ee.Date(smapL4Col.sort('system:time_start', false).first().get('system:time_start')).format('yyyy-MM-dd'));
+print('SMAP L4 2018-08-01..2026-08-01 total images (expected 23384):',
+  smapL4Col.filterDate('2018-08-01', '2026-08-02').size());
+print('SMAP L4 latest available timestamp:',
+  ee.Date(smapL4Col.sort('system:time_start', false).first().get('system:time_start')).format('yyyy-MM-dd HH:mm'));
+
+function aggregateValidLayer(layerImg) {
+  var validFrac = layerImg.mask().unmask(0).toFloat()
+    .setDefaultProjection(smapL4Proj)
+    .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 256})
+    .reproject(spec.proj36km);
+
+  return layerImg
+    .setDefaultProjection(smapL4Proj)
+    .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 256})
+    .reproject(spec.proj36km)
+    .updateMask(validFrac.gte(0.50));
+}
 
 function buildSmapL4Stack(startStr, endStr) {
   var startDate = ee.Date(startStr);
@@ -104,29 +135,31 @@ function buildSmapL4Stack(startStr, endStr) {
       return dateStr.cat('__').cat(b);
     });
 
+    var hasExact8 = dayCol.size().eq(8)
+      .and(dayCol.aggregate_array('system:time_start').distinct().size().eq(8));
+
     var dayImg = ee.Image(ee.Algorithms.If(
-      dayCol.size().gt(0),
+      hasExact8,
       (function() {
-        // GEE 托管的 SPL4SMGP/008 为 ~9 km EPSG:4326，面积加权保守聚合至 36 km EPSG:6933
-        var mean9km = dayCol.mean().setDefaultProjection(smapL4Proj);
+        // 逐 3h 影像在日均前按物理范围 [0.0, 1.0] 独立质控（兼容实测 0.9316 泥炭土）
+        var qcCol = dayCol.map(function(img) {
+          var s = img.select('sm_surface');
+          s = s.updateMask(s.gte(0.0).and(s.lte(SM_SMAPL4_MAX)));
+          var r = img.select('sm_rootzone');
+          r = r.updateMask(r.gte(0.0).and(r.lte(SM_SMAPL4_MAX)));
+          return ee.Image.cat([s, r]);
+        });
 
-        var surfValid = mean9km.select('sm_surface');
-        surfValid = surfValid.updateMask(surfValid.gte(0.0).and(surfValid.lte(0.70)));
-        var rootValid = mean9km.select('sm_rootzone');
-        rootValid = rootValid.updateMask(rootValid.gte(0.0).and(rootValid.lte(0.70)));
+        var cnt = qcCol.count().setDefaultProjection(smapL4Proj);
+        var meanDay = qcCol.mean().setDefaultProjection(smapL4Proj);
 
-        var validBoth = ee.Image.cat([surfValid, rootValid]).setDefaultProjection(smapL4Proj);
+        var surfDaily = meanDay.select('sm_surface').updateMask(cnt.select('sm_surface').eq(8));
+        var rootDaily = meanDay.select('sm_rootzone').updateMask(cnt.select('sm_rootzone').eq(8));
 
-        var validFrac = surfValid.mask().unmask(0).toFloat()
-          .setDefaultProjection(smapL4Proj)
-          .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 256})
-          .reproject(spec.proj36km);
-
-        return validBoth
-          .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 256})
-          .reproject(spec.proj36km)
-          .updateMask(validFrac.gte(0.50))
-          .toFloat();
+        return ee.Image.cat([
+          aggregateValidLayer(surfDaily),
+          aggregateValidLayer(rootDaily)
+        ]).toFloat();
       })(),
       emptySmap
     ));
@@ -137,6 +170,7 @@ function buildSmapL4Stack(startStr, endStr) {
   return ee.ImageCollection.fromImages(dailyList)
     .toBands()
     .regexpRename('^[^_]+_', '')
+    .unmask({value: NO_DATA, sameFootprint: false})
     .toFloat();
 }
 
@@ -152,6 +186,7 @@ for (var i = 0; i < YEAR_CHUNKS.length; i++) {
     crs: spec.crs,
     crsTransform: spec.crsTransform,
     maxPixels: 1e10,
-    fileFormat: 'GeoTIFF'
+    fileFormat: 'GeoTIFF',
+    formatOptions: {noData: NO_DATA}
   });
 }

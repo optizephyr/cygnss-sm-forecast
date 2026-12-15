@@ -140,13 +140,14 @@ SMAP_OUTAGE_RANGES: tuple[tuple[str, str], ...] = (
 SM_MIN_VALID: float = 0.0
 SM_MAX_VALID: float = 0.70
 SM_MAX_VALID_SAT: float = 0.70
-SM_MAX_VALID_ERA5: float = 0.80  # Allows ERA5-Land organic soils (>0.70, <=0.80)
-SM_MAX_VALID_SMAPL4: float = 0.90  # Allows SMAP L4 peat/organic soils (>0.70, <=0.90)
+SM_MAX_VALID_ERA5: float = 0.80  # Engineering bound slightly above H-TESSEL organic-soil porosity (0.766)
+SM_MAX_VALID_SMAPL4: float = 1.0  # Engineering bound preserving native SPL4SMGP v8 outputs >0.90 (up to ~0.932 observed; >0.90 flagged for sensitivity check)
 ERA5_ROOT_WEIGHTS: tuple[float, float, float] = (0.07, 0.21, 0.72)
 
+PREPROCESS_SCHEMA_VERSION: str = "v2.2_gee_audited"
 GEE_NODATA_VALUE: float = -9999.0
 GEE_EXPECTED_YEAR_CHUNKS: int = 8
-STATIC_GEE_REQUIRED_BANDS: tuple[str, ...] = (
+STATIC_GEE_LEGACY_REQUIRED_BANDS: tuple[str, ...] = (
     "elev_mean",
     "elev_std",
     "sand",
@@ -155,11 +156,13 @@ STATIC_GEE_REQUIRED_BANDS: tuple[str, ...] = (
     "lai_clim",
     "land_frac",
 )
-STATIC_GEE_OPTIONAL_BANDS: tuple[str, ...] = (
+STATIC_GEE_REQUIRED_BANDS: tuple[str, ...] = STATIC_GEE_LEGACY_REQUIRED_BANDS + (
     "lake_cover",
     "glacier_mask",
     "era5_valid_frac",
     "st4_train_max",
+)
+STATIC_GEE_OPTIONAL_BANDS: tuple[str, ...] = (
     "vod_clim",
     "irrig_frac",
     "cropland_frac",
@@ -218,7 +221,7 @@ PHYSICAL_BOUNDS: dict[str, tuple[float, float]] = {
     "sm_sat": (SM_MIN_VALID, SM_MAX_VALID_SAT),
     "sm_era5": (SM_MIN_VALID, SM_MAX_VALID_ERA5),
     "sm_smapl4": (SM_MIN_VALID, SM_MAX_VALID_SMAPL4),
-    "tp": (0.0, 1000.0),  # Live GEE 8yr 36km max: r3_cn=586.9 mm/day, r2_au=499.3 mm/day
+    "tp": (0.0, 1000.0),  # Engineering ceiling accommodating extreme tropical cyclone rainfall (native 8yr max 618 mm/d; 36km upper bound 587 mm/d)
     "t2m": (220.0, 335.0),
     "d2m": (200.0, 325.0),
     "ssrd": (0.0, 500.0),

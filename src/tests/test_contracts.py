@@ -485,7 +485,7 @@ class TestContractGates(unittest.TestCase):
         self.assertEqual(PHYSICAL_BOUNDS["sm"], (0.0, 0.70))
         self.assertEqual(PHYSICAL_BOUNDS["sm_sat"], (0.0, 0.70))
         self.assertEqual(PHYSICAL_BOUNDS["sm_era5"], (0.0, 0.80))
-        self.assertEqual(PHYSICAL_BOUNDS["sm_smapl4"], (0.0, 0.90))
+        self.assertEqual(PHYSICAL_BOUNDS["sm_smapl4"], (0.0, 1.0))
         self.assertEqual(PHYSICAL_BOUNDS["tp"], (0.0, 1000.0))
         self.assertEqual(PHYSICAL_BOUNDS["t2m"], (220.0, 335.0))
         self.assertEqual(PHYSICAL_BOUNDS["ssrd"], (0.0, 500.0))
@@ -516,7 +516,7 @@ class TestContractGates(unittest.TestCase):
 
             check_physical_bounds("sm", np.array([0.05, 0.35, np.nan], dtype=np.float32))
             check_physical_bounds("sm_era5", np.array([0.05, 0.766, np.nan], dtype=np.float32))
-            check_physical_bounds("sm_smapl4", np.array([0.05, 0.88, np.nan], dtype=np.float32))
+            check_physical_bounds("sm_smapl4", np.array([0.05, 0.932, np.nan], dtype=np.float32))
             check_physical_bounds("tp", np.array([0.0, 45.2], dtype=np.float32))
             check_physical_bounds("t2m", np.array([250.0, 310.0], dtype=np.float32))
             check_physical_bounds("ssrd", np.array([0.0, 350.0], dtype=np.float32))
@@ -526,7 +526,7 @@ class TestContractGates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_physical_bounds("sm_era5", np.array([0.85], dtype=np.float32))
             with self.assertRaises(ValueError):
-                check_physical_bounds("sm_smapl4", np.array([0.95], dtype=np.float32))
+                check_physical_bounds("sm_smapl4", np.array([1.05], dtype=np.float32))
             with self.assertRaises(ValueError):
                 check_physical_bounds("t2m", np.array([15.0], dtype=np.float32))
             with self.assertRaises(ValueError):

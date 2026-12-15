@@ -1,18 +1,19 @@
 """Ingest Google Earth Engine exported GeoTIFFs into standardized Zarr stores.
 
 Expects GEE exports in `data/raw/gee_exports/cygnss_36km_{region}/` (or CYGNSS_GEE_EXPORTS_DIR):
-  - static_{region}.tif                  -> static.zarr + grid_meta.zarr
+  - static_{region}.tif                  -> static.zarr + grid_meta.zarr (11 formal static bands)
   - era5_target_{region}_y*.tif          -> target_daily.zarr (era5_sm_surf/shal/root)
-  - era5_met_{region}_y*.tif             -> met_era5_daily.zarr (met_tp/t2m/d2m/ssrd)
+  - era5_met_{region}_y*.tif             -> met_era5_daily.zarr (5 formal bands: met_tp/t2m/d2m/ssrd/ssr)
   - smapl4_{region}_y*.tif               -> target_daily.zarr (smapl4_sm_surf/root, optional unless --require-smapl4)
 
-Guarantees:
-  - Exact shape, GeoTransform, and EPSG:6933 CRS verification on every GeoTIFF.
-  - Masked / NoData reading (`masked=True -> np.nan`) so ocean / missing pixels are never read as 0.
-  - Strict completeness checks: expected yearly file count (8), malformed/unexpected band rejection,
-    zero duplicate `(date, var)` pairs, full 2,923-day coverage per variable, all-NaN diagnostics,
-    and source-specific physical bounds (`sm_era5`, `sm_smapl4`, static & meteorological bounds).
-  - Atomic Zarr staging and swap: failed ingestion never corrupts or overwrites previously validated stores.
+Formal mode guarantees (default):
+  - Exact shape, GeoTransform, EPSG:6933 CRS, and explicit `noData == -9999` verification.
+  - Rejects legacy 7-band static exports and legacy 4-band met exports unless `--allow-legacy-schema` is set
+    (verified legacy Float32-NaN `era5_target` files can be selectively reused via `--allow-legacy-era5-target`).
+  - Strict completeness checks: 8 yearly files, malformed/unexpected band rejection, zero duplicate `(date, var)`,
+    full 2,923-day coverage per variable, zero unexpected whole-day all-NaN placeholders, and source-specific
+    physical bounds (`sm_era5`, `sm_smapl4` with `>0.90` sensitivity count logging, static & meteorological bounds).
+  - Atomic Zarr staging and swap with `preprocess_schema_version` group metadata.
 
 Usage:
     python -m src.data.ingest_gee --region r1_us
@@ -32,8 +33,11 @@ from configs.constants import (
     DATE_END,
     DATE_START,
     GEE_EXPECTED_YEAR_CHUNKS,
+    GEE_NODATA_VALUE,
     PHYSICAL_BOUNDS,
+    PREPROCESS_SCHEMA_VERSION,
     REGIONS,
+    STATIC_GEE_LEGACY_REQUIRED_BANDS,
     STATIC_GEE_OPTIONAL_BANDS,
     STATIC_GEE_REQUIRED_BANDS,
 )
@@ -58,8 +62,28 @@ def _verify_raster_crs(src: Any) -> None:
         )
 
 
-def _verify_raster_alignment(src: Any, region: str, tol_m: float = 1.0) -> None:
-    """Assert GeoTIFF exact (H_canvas, W_canvas) shape, EPSG:6933 CRS, and GeoTransform."""
+def _verify_raster_nodata(src: Any, *, require_explicit_nodata: bool) -> None:
+    """Assert GeoTIFF carries the formal explicit NoData tag (`-9999.0`) when required."""
+    import numpy as np
+
+    if not require_explicit_nodata:
+        return
+    if src.nodata is None or np.isnan(src.nodata) or abs(float(src.nodata) - GEE_NODATA_VALUE) > 1e-3:
+        raise ValueError(
+            f"{src.name}: missing or non-standard GeoTIFF NoData tag ({src.nodata!r}); "
+            f"formal exports must set formatOptions={{noData: {GEE_NODATA_VALUE}}} "
+            "(pass allow_legacy_schema=True or allow_legacy_era5_target=True only for verified legacy files)."
+        )
+
+
+def _verify_raster_alignment(
+    src: Any,
+    region: str,
+    tol_m: float = 1.0,
+    *,
+    require_explicit_nodata: bool = False,
+) -> None:
+    """Assert GeoTIFF exact (H_canvas, W_canvas) shape, EPSG:6933 CRS, GeoTransform, and optional NoData tag."""
     spec = REGIONS[region]
     h_exp, w_exp = spec.canvas_shape
     if (src.height, src.width) != (h_exp, w_exp):
@@ -67,6 +91,7 @@ def _verify_raster_alignment(src: Any, region: str, tol_m: float = 1.0) -> None:
             f"{src.name}: shape mismatch {(src.height, src.width)} != expected {(h_exp, w_exp)}"
         )
     _verify_raster_crs(src)
+    _verify_raster_nodata(src, require_explicit_nodata=require_explicit_nodata)
     exp_gt = expected_canvas_geotransform(region)
     t = src.transform
     obs_gt = (t.c, t.a, t.b, t.f, t.d, t.e)
@@ -92,6 +117,7 @@ def _atomic_update_zarr(
     arrays_to_write: dict[str, tuple[Any, str | None, dict[str, Any] | None]],
     *,
     preserve_existing: bool = True,
+    group_attrs: dict[str, Any] | None = None,
 ) -> None:
     """Stage Zarr writes into a temp directory and atomically swap into place."""
     zarr_path = Path(zarr_path)
@@ -108,6 +134,8 @@ def _atomic_update_zarr(
 
         for name, (data, dtype, attrs) in arrays_to_write.items():
             write_zarr_array(grp, name, data, dtype=dtype, attrs=attrs)
+        if group_attrs:
+            grp.attrs.update(group_attrs)
 
         if zarr_path.exists():
             os.replace(zarr_path, backup_path)
@@ -125,7 +153,13 @@ def _atomic_update_zarr(
         raise
 
 
-def ingest_static(region: str, src_dir: Path, out_dir: Path) -> dict[str, Any]:
+def ingest_static(
+    region: str,
+    src_dir: Path,
+    out_dir: Path,
+    *,
+    allow_legacy_schema: bool = False,
+) -> dict[str, Any]:
     """Validate and atomically ingest static_{region}.tif -> grid_meta.zarr and static.zarr."""
     import numpy as np
     import rasterio
@@ -134,11 +168,18 @@ def ingest_static(region: str, src_dir: Path, out_dir: Path) -> dict[str, Any]:
     if not tif_path.is_file():
         raise FileNotFoundError(f"Missing GEE static export: {tif_path}")
 
+    required_bands = (
+        STATIC_GEE_LEGACY_REQUIRED_BANDS if allow_legacy_schema else STATIC_GEE_REQUIRED_BANDS
+    )
     allowed_bands = set(STATIC_GEE_REQUIRED_BANDS) | set(STATIC_GEE_OPTIONAL_BANDS)
     bands_data: dict[str, np.ndarray] = {}
 
     with rasterio.open(tif_path) as src:
-        _verify_raster_alignment(src, region)
+        _verify_raster_alignment(
+            src,
+            region,
+            require_explicit_nodata=not allow_legacy_schema,
+        )
         if src.count != len(src.descriptions):
             raise ValueError(f"{tif_path.name}: band count mismatch with descriptions")
         for idx, desc in enumerate(src.descriptions, start=1):
@@ -156,9 +197,12 @@ def ingest_static(region: str, src_dir: Path, out_dir: Path) -> dict[str, Any]:
                 check_physical_bounds(name, arr, allow_all_nan=False)
             bands_data[name] = arr
 
-    missing_req = [b for b in STATIC_GEE_REQUIRED_BANDS if b not in bands_data]
+    missing_req = [b for b in required_bands if b not in bands_data]
     if missing_req:
-        raise ValueError(f"{tif_path.name}: missing required static bands: {missing_req}")
+        raise ValueError(
+            f"{tif_path.name}: missing required static bands: {missing_req} "
+            "(re-export with updated cygnss_01_static.js, or pass --allow-legacy-schema for debugging)."
+        )
 
     sc = bands_data["sand"] + bands_data["clay"]
     valid_sc = np.isfinite(sc)
@@ -169,6 +213,7 @@ def ingest_static(region: str, src_dir: Path, out_dir: Path) -> dict[str, Any]:
     if not np.any(np.isfinite(lf) & (lf >= 0.50)):
         raise ValueError(f"{tif_path.name}: land_frac has zero pixels >= 0.50")
 
+    schema_ver = "legacy_v1" if allow_legacy_schema else PREPROCESS_SCHEMA_VERSION
     grid = build_grid_meta(region, scope="canvas")
     grid_payload: dict[str, tuple[Any, str | None, dict[str, Any] | None]] = {
         "global_row": (grid.global_row, "int32", None),
@@ -185,18 +230,27 @@ def ingest_static(region: str, src_dir: Path, out_dir: Path) -> dict[str, Any]:
         static_payload[name] = (
             arr,
             "float32",
-            {"valid_pixel_count": int(np.isfinite(arr).sum()), "source_file": tif_path.name},
+            {
+                "valid_pixel_count": int(np.isfinite(arr).sum()),
+                "source_file": tif_path.name,
+                "preprocess_schema_version": schema_ver,
+            },
         )
 
-    _atomic_update_zarr(out_dir / "grid_meta.zarr", grid_payload, preserve_existing=False)
-    _atomic_update_zarr(out_dir / "static.zarr", static_payload, preserve_existing=True)
+    g_attrs = {"region": region, "preprocess_schema_version": schema_ver}
+    _atomic_update_zarr(out_dir / "grid_meta.zarr", grid_payload, preserve_existing=False, group_attrs=g_attrs)
+    _atomic_update_zarr(out_dir / "static.zarr", static_payload, preserve_existing=True, group_attrs=g_attrs)
 
     summary = {
         "region": region,
+        "schema_version": schema_ver,
         "bands": list(bands_data),
         "n_land_ge05": int((np.isfinite(lf) & (lf >= 0.50)).sum()),
     }
-    print(f"[ingest_static] Wrote {summary['bands']} to {out_dir / 'static.zarr'} (land>=0.5: {summary['n_land_ge05']})")
+    print(
+        f"[ingest_static] Wrote {summary['bands']} ({schema_ver}) to {out_dir / 'static.zarr'} "
+        f"(land>=0.5: {summary['n_land_ge05']})"
+    )
     return summary
 
 
@@ -210,6 +264,10 @@ def _ingest_daily_stack(
     optional_var_names: tuple[str, ...] = (),
     expected_file_count: int = GEE_EXPECTED_YEAR_CHUNKS,
     strict_completeness: bool = True,
+    max_all_nan_days: int = 0,
+    allowed_missing_dates: set[str] | None = None,
+    require_explicit_nodata: bool = True,
+    schema_version: str = PREPROCESS_SCHEMA_VERSION,
 ) -> dict[str, Any]:
     """Validate and atomically stack yearly multi-band GEE GeoTIFFs (`yyyyMMdd__var`) onto the 2,923-day axis."""
     import numpy as np
@@ -235,7 +293,11 @@ def _ingest_daily_stack(
 
     for tif_path in sorted(tif_paths):
         with rasterio.open(tif_path) as src:
-            _verify_raster_alignment(src, region)
+            _verify_raster_alignment(
+                src,
+                region,
+                require_explicit_nodata=require_explicit_nodata,
+            )
             for idx, desc in enumerate(src.descriptions, start=1):
                 if not desc or "__" not in str(desc):
                     raise ValueError(
@@ -259,6 +321,12 @@ def _ingest_daily_stack(
                 total_bands_read += 1
 
     active_vars = list(var_names) + [v for v in optional_var_names if seen_dates[v]]
+    for var in var_names:
+        if not seen_dates[var]:
+            raise ValueError(
+                f"Required variable {var!r} was not found in any input GeoTIFF "
+                f"(expected variables: {var_names})."
+            )
 
     if strict_completeness:
         for var in active_vars:
@@ -273,6 +341,10 @@ def _ingest_daily_stack(
                 f"Total bands read ({total_bands_read}) != expected ({exp_total_bands}) for {active_vars}"
             )
 
+    allow_set = {
+        f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 and d.isdigit() else d
+        for d in (allowed_missing_dates or set())
+    }
     diagnostics: dict[str, dict[str, Any]] = {}
     payload: dict[str, tuple[Any, str | None, dict[str, Any] | None]] = {
         "date": ([d.isoformat() for d in all_dates], "U10", None),
@@ -282,23 +354,49 @@ def _ingest_daily_stack(
         data = arrays[var]
         if var in bound_kinds:
             check_physical_bounds(bound_kinds[var], data, allow_all_nan=False)
+
+        # Check whole-day all-NaN slices across all ingested dates (or full 2,923-day axis in strict mode)
         day_has_finite = np.isfinite(data).any(axis=(1, 2))
-        all_nan_dates = [all_dates[i].isoformat() for i, ok in enumerate(day_has_finite) if not ok]
+        read_indices = (
+            range(n_days)
+            if strict_completeness
+            else sorted(date_to_idx[d_str] for d_str in seen_dates[var])
+        )
+        all_nan_dates_in_scope = [all_dates[i].isoformat() for i in read_indices if not day_has_finite[i]]
+        unexpected_all_nan = [d for d in all_nan_dates_in_scope if d not in allow_set]
+        if max_all_nan_days >= 0 and len(unexpected_all_nan) > max_all_nan_days:
+            raise ValueError(
+                f"{var}: found {len(unexpected_all_nan)} unexpected whole-day all-NaN slices "
+                f"(max_all_nan_days={max_all_nan_days}, first 10: {unexpected_all_nan[:10]})"
+            )
+
+        all_nan_dates_full = [all_dates[i].isoformat() for i, ok in enumerate(day_has_finite) if not ok]
         valid_frac = float(np.isfinite(data).mean())
-        diag = {
+        diag: dict[str, Any] = {
+            "preprocess_schema_version": schema_version,
             "n_source_files": len(tif_paths),
             "n_unique_dates_read": len(seen_dates[var]),
-            "n_all_nan_days": len(all_nan_dates),
-            "all_nan_dates_sample": all_nan_dates[:20],
+            "n_all_nan_days": len(all_nan_dates_full),
+            "n_all_nan_days_read": len(all_nan_dates_in_scope),
+            "all_nan_dates_sample": all_nan_dates_in_scope[:20],
             "finite_fraction": round(valid_frac, 6),
         }
+        if bound_kinds.get(var) == "sm_smapl4":
+            gt090_mask = np.isfinite(data) & (data > 0.90)
+            diag["n_px_gt090"] = int(gt090_mask.sum())
+            diag["n_days_gt090"] = int(gt090_mask.any(axis=(1, 2)).sum())
         diagnostics[var] = diag
         payload[var] = (data, "float32", diag)
 
-    _atomic_update_zarr(zarr_path, payload, preserve_existing=True)
+    _atomic_update_zarr(
+        zarr_path,
+        payload,
+        preserve_existing=True,
+        group_attrs={"region": region, "preprocess_schema_version": schema_version},
+    )
     print(
-        f"[ingest_daily] Wrote {list(arrays)} ({n_days} days, {total_bands_read} bands from {len(tif_paths)} files) "
-        f"to {zarr_path} | all-NaN days: { {k: v['n_all_nan_days'] for k, v in diagnostics.items()} }"
+        f"[ingest_daily] Wrote {active_vars} ({n_days} days, {total_bands_read} bands from {len(tif_paths)} files) "
+        f"to {zarr_path} | all-NaN read days: { {k: v['n_all_nan_days_read'] for k, v in diagnostics.items()} }"
     )
     return {
         "zarr_path": str(zarr_path),
@@ -311,21 +409,27 @@ def _ingest_daily_stack(
 def run_ingest(
     region: str,
     src_dir: Path | None = None,
+    out_dir: Path | None = None,
     skip_missing: bool = False,
     require_smapl4: bool = False,
     strict_completeness: bool = True,
+    allow_legacy_schema: bool = False,
+    allow_legacy_era5_target: bool = False,
+    max_all_nan_days: int = 0,
+    allowed_missing_dates: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Ingest all GEE GeoTIFF products for a region with strict validation and atomic Zarr writes."""
+    """Ingest all GEE GeoTIFF products for a region with strict schema/completeness gates and atomic Zarr writes."""
     src = src_dir or gee_region_dir(region)
-    out = processed_region_dir(region)
+    out = out_dir or processed_region_dir(region)
     out.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {"region": region}
 
     if (src / f"static_{region}.tif").is_file() or not skip_missing:
-        report["static"] = ingest_static(region, src, out)
+        report["static"] = ingest_static(region, src, out, allow_legacy_schema=allow_legacy_schema)
 
     era5_target_tifs = sorted(src.glob(f"era5_target_{region}_*.tif"))
     if era5_target_tifs or not skip_missing:
+        legacy_target = allow_legacy_schema or allow_legacy_era5_target
         report["era5_target"] = _ingest_daily_stack(
             region=region,
             tif_paths=era5_target_tifs,
@@ -333,15 +437,25 @@ def run_ingest(
             zarr_path=out / "target_daily.zarr",
             bound_kinds={"era5_sm_surf": "sm_era5", "era5_sm_shal": "sm_era5", "era5_sm_root": "sm_era5"},
             strict_completeness=strict_completeness,
+            max_all_nan_days=max_all_nan_days,
+            allowed_missing_dates=allowed_missing_dates,
+            require_explicit_nodata=not legacy_target,
+            schema_version="legacy_era5_target_v1" if legacy_target else PREPROCESS_SCHEMA_VERSION,
         )
 
     era5_met_tifs = sorted(src.glob(f"era5_met_{region}_*.tif"))
     if era5_met_tifs or not skip_missing:
+        met_req = (
+            ("met_tp", "met_t2m", "met_d2m", "met_ssrd")
+            if allow_legacy_schema
+            else ("met_tp", "met_t2m", "met_d2m", "met_ssrd", "met_ssr")
+        )
+        met_opt = ("met_ssr",) if allow_legacy_schema else ()
         report["era5_met"] = _ingest_daily_stack(
             region=region,
             tif_paths=era5_met_tifs,
-            var_names=("met_tp", "met_t2m", "met_d2m", "met_ssrd"),
-            optional_var_names=("met_ssr",),
+            var_names=met_req,
+            optional_var_names=met_opt,
             zarr_path=out / "met_era5_daily.zarr",
             bound_kinds={
                 "met_tp": "tp",
@@ -351,6 +465,10 @@ def run_ingest(
                 "met_ssr": "ssr",
             },
             strict_completeness=strict_completeness,
+            max_all_nan_days=max_all_nan_days,
+            allowed_missing_dates=allowed_missing_dates,
+            require_explicit_nodata=not allow_legacy_schema,
+            schema_version="legacy_v1" if allow_legacy_schema else PREPROCESS_SCHEMA_VERSION,
         )
 
     smapl4_tifs = sorted(src.glob(f"smapl4_{region}_*.tif"))
@@ -362,6 +480,10 @@ def run_ingest(
             zarr_path=out / "target_daily.zarr",
             bound_kinds={"smapl4_sm_surf": "sm_smapl4", "smapl4_sm_root": "sm_smapl4"},
             strict_completeness=strict_completeness,
+            max_all_nan_days=max_all_nan_days,
+            allowed_missing_dates=allowed_missing_dates,
+            require_explicit_nodata=not allow_legacy_schema,
+            schema_version="legacy_v1" if allow_legacy_schema else PREPROCESS_SCHEMA_VERSION,
         )
     else:
         print(
@@ -387,6 +509,22 @@ def main() -> None:
         action="store_true",
         help="Disable strict 8-file / 2,923-day completeness checks (for debugging subsets only).",
     )
+    parser.add_argument(
+        "--allow-legacy-schema",
+        action="store_true",
+        help="Allow legacy 7-band static, 4-band met, and implicit NoData GeoTIFFs (NOT for formal experiments).",
+    )
+    parser.add_argument(
+        "--allow-legacy-era5-target",
+        action="store_true",
+        help="Conditionally allow reusing verified legacy Float32-NaN era5_target files while keeping static/met strict.",
+    )
+    parser.add_argument(
+        "--max-all-nan-days",
+        type=int,
+        default=0,
+        help="Maximum unexpected whole-day all-NaN slices allowed across ingested dates (default: 0; negative disables).",
+    )
     args = parser.parse_args()
     run_ingest(
         args.region,
@@ -394,6 +532,9 @@ def main() -> None:
         skip_missing=args.skip_missing,
         require_smapl4=args.require_smapl4,
         strict_completeness=not args.allow_partial_years,
+        allow_legacy_schema=args.allow_legacy_schema,
+        allow_legacy_era5_target=args.allow_legacy_era5_target,
+        max_all_nan_days=args.max_all_nan_days,
     )
 
 

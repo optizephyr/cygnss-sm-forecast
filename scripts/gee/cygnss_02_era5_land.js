@@ -1,11 +1,22 @@
 // =========================================================================
-// 脚本 2：ERA5-Land 逐日目标（3 土层）与阶段二理想气象（4 核心）导出
-// 严格对应《实验规范与变量约定_v2.md》
+// 脚本 2：ERA5-Land 逐日目标（3 土层）与阶段二再分析气象（5 通道：tp/t2m/d2m/ssrd/ssr）导出
+// 严格对应《实验规范与变量约定_v2.md》（v2.1 审阅与 GEE 实测修订版）
+//
+// 实测修订要点：
+//   1. 土壤湿度：聚合前剔除 <0 或 >0.80 异常值（保留 H-TESSEL 有机土合法饱和值 <= 0.766），
+//      消除沙漠区 -1e-20 浮点噪声，再经面积加权保守聚合至 36 km。
+//   2. 气象 5 通道：实测表明默认 `resample('bilinear')` 存在尺度依赖且与强制原生 0.1° 插值差异显著，
+//      而与 36 km 面积均值月均仅差 0.075 K / 0.15 W/m²；为统一气象强迫与土壤湿度的空间代表性，
+//      全部统一改为显式陆地掩码加权保守聚合 (`reduceResolution(mean)`)，同步导出 `met_ssrd` 与 `met_ssr`。
+//   3. 缺失值编码：统一 `unmask({value: -9999, sameFootprint: false}).toFloat()` + `noData: -9999`。
 // =========================================================================
 
 var REGION_ID = 'r1_us'; // 可切换: 'r1_us' | 'r2_au' | 'r3_cn'
 
-// GEE GeoTools 后端无法解析简写 'EPSG:6933'，须使用实测通过的等价 OGC WKT（精确对应 EPSG:6933）
+var NO_DATA = -9999.0;
+var SM_ERA5_MAX = 0.80; // 工程上限：高于 H-TESSEL 有机土孔隙度 0.766 m³/m³
+
+// GEE GeoTools 后端无法解析简写 'EPSG:6933'，使用实测等价的 OGC WKT（精确对应 EPSG:6933）
 var CRS_GRID =
   'PROJCS["WGS 84 / NSIDC EASE-Grid 2.0 Global",' +
   'GEOGCS["WGS 84",DATUM["WGS_1984",' +
@@ -79,8 +90,18 @@ var era5Proj = ee.Image(era5Col.filterDate(TRAIN_START, '2018-08-05').first())
   .projection();
 
 print('[cygnss_02_era5_land] Region:', spec.id, 'Expected (H x W):', spec.height, 'x', spec.width);
+print('ERA5-Land 2018-08-01..2026-08-01 count (expected 2923):',
+  era5Col.filterDate('2018-08-01', '2026-08-02').size());
 print('ERA5-Land latest available date:',
   ee.Date(era5Col.sort('system:time_start', false).first().get('system:time_start')).format('yyyy-MM-dd'));
+
+function qcEra5Sm(band) {
+  // 先对原始值做下界容差判断，仅保留 [-1e-6, SM_ERA5_MAX] 有效像元（拦截真实负异常如 -0.3/-9999），
+  // 再将干燥区极微浮点负噪声 (-1e-20) 钳位至 0.0
+  var eps = 1e-6;
+  var valid = band.gte(-eps).and(band.lte(SM_ERA5_MAX));
+  return band.updateMask(valid).max(0.0);
+}
 
 function buildEra5TargetStack(startStr, endStr) {
   var startDate = ee.Date(startStr);
@@ -103,12 +124,12 @@ function buildEra5TargetStack(startStr, endStr) {
     });
 
     var dayImg = ee.Image(ee.Algorithms.If(
-      dayCol.size().gt(0),
+      dayCol.size().eq(1),
       (function() {
         var img = ee.Image(dayCol.first());
-        var s1 = img.select('volumetric_soil_water_layer_1');
-        var s2 = img.select('volumetric_soil_water_layer_2');
-        var s3 = img.select('volumetric_soil_water_layer_3');
+        var s1 = qcEra5Sm(img.select('volumetric_soil_water_layer_1'));
+        var s2 = qcEra5Sm(img.select('volumetric_soil_water_layer_2'));
+        var s3 = qcEra5Sm(img.select('volumetric_soil_water_layer_3'));
         var root = s1.multiply(0.07).add(s2.multiply(0.21)).add(s3.multiply(0.72));
 
         var raw3 = ee.Image.cat([s1, s2, root]).setDefaultProjection(era5Proj);
@@ -127,6 +148,7 @@ function buildEra5TargetStack(startStr, endStr) {
   return ee.ImageCollection.fromImages(dailyList)
     .toBands()
     .regexpRename('^[^_]+_', '')
+    .unmask({value: NO_DATA, sameFootprint: false})
     .toFloat();
 }
 
@@ -146,39 +168,28 @@ function buildEra5MetStack(startStr, endStr) {
     var dateStr = d.format('yyyyMMdd');
     var dayCol = subCol.filterDate(d, d.advance(1, 'day'));
 
-    // 同时导出 met_ssrd（向下短波，对接 GFS DSWRF）与 met_ssr（净短波，对接 TIGGE 176）
     var outBands = ee.List(['met_tp', 'met_t2m', 'met_d2m', 'met_ssrd', 'met_ssr']).map(function(b) {
       return dateStr.cat('__').cat(b);
     });
 
     var dayImg = ee.Image(ee.Algorithms.If(
-      dayCol.size().gt(0),
+      dayCol.size().eq(1),
       (function() {
         var img = ee.Image(dayCol.first());
         var landMask = img.select('volumetric_soil_water_layer_1').mask();
 
-        var tp36 = img.select('total_precipitation_sum')
-          .multiply(1000.0)
-          .max(0.0)
-          .updateMask(landMask)
-          .setDefaultProjection(era5Proj)
-          .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 1024})
-          .reproject(spec.proj36km);
-
-        var atmRaw = ee.Image.cat([
+        var metRaw = ee.Image.cat([
+          img.select('total_precipitation_sum').multiply(1000.0).max(0.0),
           img.select('temperature_2m'),
           img.select('dewpoint_temperature_2m'),
           img.select('surface_solar_radiation_downwards_sum').divide(86400.0).max(0.0),
           img.select('surface_net_solar_radiation_sum').divide(86400.0).max(0.0)
         ]).updateMask(landMask).setDefaultProjection(era5Proj);
 
-        var atmBilin = atmRaw.resample('bilinear').reproject(spec.proj36km);
-        var atmFallback = atmRaw
+        return metRaw
           .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 1024})
-          .reproject(spec.proj36km);
-        var atm36 = atmBilin.unmask(atmFallback);
-
-        return ee.Image.cat([tp36, atm36]).toFloat();
+          .reproject(spec.proj36km)
+          .toFloat();
       })(),
       emptyMet
     ));
@@ -189,6 +200,7 @@ function buildEra5MetStack(startStr, endStr) {
   return ee.ImageCollection.fromImages(dailyList)
     .toBands()
     .regexpRename('^[^_]+_', '')
+    .unmask({value: NO_DATA, sameFootprint: false})
     .toFloat();
 }
 
@@ -204,7 +216,8 @@ for (var i = 0; i < YEAR_CHUNKS.length; i++) {
     crs: spec.crs,
     crsTransform: spec.crsTransform,
     maxPixels: 1e10,
-    fileFormat: 'GeoTIFF'
+    fileFormat: 'GeoTIFF',
+    formatOptions: {noData: NO_DATA}
   });
 
   Export.image.toDrive({
@@ -216,6 +229,7 @@ for (var i = 0; i < YEAR_CHUNKS.length; i++) {
     crs: spec.crs,
     crsTransform: spec.crsTransform,
     maxPixels: 1e10,
-    fileFormat: 'GeoTIFF'
+    fileFormat: 'GeoTIFF',
+    formatOptions: {noData: NO_DATA}
   });
 }
