@@ -1,15 +1,34 @@
-# 实验 1-5 批处理配置清单（严格对齐《实验设计_v2_36km.md》与《实验规范与变量约定_v2.md》v2.2 最终冻结版）
+# 实验 1-5 批处理配置清单（严格对齐《实验设计_v2_36km.md》与《实验规范与变量约定_v2.md》v2.3 最终冻结版）
 project:
   name: cygnss_36km_sm_forecast
-  version: "2.2"
+  version: "2.3"
   default_seed: 42
   multi_seeds: [42, 1024, 2026]
   primary_research_question: "在相同气象、静态条件与配对样本上，向已有 SMAP 预报体系加入 CYGNSS 的边际增益与有效提前期"
-  radiation_mode: ssrd  # 正式训练全阶段锁定单一物理定义（ssrd 对应 GFS；若改用 TIGGE 176 须全链路切为 ssr）
+  radiation_mode: ssrd  # 正式训练全阶段锁定单一物理定义（ssrd 对应 GFS；若改用 TIGGE 176 须全链路切为 ssr 并检查一致性）
   calibration_isolation:
     cygnss_calib_end: "2023-11-15"
-    unified_isolated_val_start_age7: "2023-12-22"
-    unified_isolated_val_start_hist30_age14: "2023-12-29"
+    val_selection_priority: full_val_primary_isolated_reselect_sensitivity
+    isolated_start_by_hist_and_age:
+      h7_age7: "2023-11-29"
+      h14_age7: "2023-12-06"
+      h30_age7: "2023-12-22"
+      h7_age14: "2023-12-06"
+      h14_age14: "2023-12-13"
+      h30_age14: "2023-12-29"
+
+mask_and_training_rules:
+  r1_primary_domain: conus_us_interior_by_pixel_center
+  r1_sensitivity_domain: full_bounding_roi
+  scope_a_regional: "land_frac >= 0.50 AND non_open_water AND non_permafrost"
+  scope_b_primary: "scope_a AND cygnss_train_raw_valid_days >= 274 (15% of 1826 calendar days)"
+  failure_denominator: eligible_set_E
+  conditional_pairing_set: joint_success_set_J
+  deterministic_primary_loss: equal_lead_L1_on_unclipped_standardized_state
+  probabilistic_loss: multi_quantile_pinball
+  early_stop_metric: val_mean_physical_state_mae_ties_earliest_epoch
+  exp3_shared_lead0_pairs: [[e3a_smap_nofut, g2_smap], [e3b_dual_nofut, g4_cyg_smap]]
+  exp4_stress_test_freeze_lead0: true
 
 primary_confirmatory_spec:
   region: r1_us
@@ -49,8 +68,11 @@ event_warning_spec:
   min_consecutive_days: 2
   max_merge_valid_normal_gap_days: 1
   onset_tolerance_days: 1
+  single_run_full_tol_true_onset_10d: [2, 8]   # 最多提前 7 天完整容差评价
+  single_run_full_tol_true_onset_7d: [2, 5]    # 最多提前 4 天完整容差评价
   require_release_le_true_onset: true
   same_run_confirmation_only: true
+  use_identical_opportunity_set_for_num_and_den: true
   boundary_censored_policy: report_separately_never_count_as_miss
   physical_sig_direction_thresh: train_median_abs_dtheta_by_depth_lead
   physical_sig_direction_sensitivity_m3m3: 0.01
@@ -67,10 +89,11 @@ batches:
     experiments: [e1, e2, e3, e5]
     models: [baseline, lgbm, lstm, encdec_lstm]
   batch_2_operational_upgrade:
-    description: "R1 实验 4 双轨延迟模拟与实验 5B 重训对照 + base_ch=16 U-Net + EncDecEALSTM 概率头"
+    description: "R1 实验 4 双轨延迟模拟与实验 5B 重训对照 + base_ch=16 U-Net + EncDecEALSTM 概率头（按实验去重跳过第 1 批已跑项）"
     regions: [r1_us]
     experiments: [e1, e3, e4, e5]
-    models: [unet, ealstm, encdec_ealstm, encdec_ealstm_q]
+    models: [lgbm, encdec_lstm, unet, ealstm, encdec_ealstm, encdec_ealstm_q]
+    deduplicate_completed_runs: true
   batch_3_cross_region:
     description: "R2（配 OzNet）与 R3（无地面站网）跨区域重复验证（本地重训）"
     regions: [r2_au, r3_cn]
@@ -144,7 +167,9 @@ experiments:
       - e3s2_histmet_cyg
       - g_nosat
       - g1_cyg
-    standalone_single_product_group: g3_amsr2
+    standalone_single_product_group:
+      group: g3_amsr2
+      fixed_dual_sat_slots: false
     models: [lgbm, encdec_lstm, encdec_ealstm, encdec_ealstm_q]
     slices: [all, smm_q, vod_q, elev_std_bin, irrig_crop]
 
@@ -161,6 +186,8 @@ experiments:
     hist_met_first_9d_source: era5_land
     hist_met_last_5d_modes: [fixed_old_12z_12_132h, rolling_daily_12z_12_36h]
     latency_experiment_tracks: [adapted_retrain_primary, frozen_zero_latency_stress]
+    reuse_rt1_when_sweeping_cygnss_latency: true
+    sustained_below_threshold_rule: backward_contiguous_tail_from_max_latency_simultaneous_upper_lt_delta
     max_age_primary_curve_days: 7
     max_age_sensitivity_curve_days: 14
     latency_grid_cygnss_days: [0, 1, 2, 3, 4, 5, 6, 7]
@@ -186,7 +213,8 @@ experiments:
     description: "实验 5A 冻结模型时间敏感性分析 + 实验 5B 全局日历定相位降频重训对照"
     e5a_frozen_sensitivity:
       freeze_from: [e1, e3]
-      source_group: g1_cyg
+      source_groups: [g1_cyg, g4_cyg_smap]  # g4_cyg_smap 固定 SMAP/气象，量化冻结双星模型对 CYGNSS 时间信息扰动的敏感性
+      target_satellite: cyg
       cf_modes: [cf0_orig, cf1_smap_freq, cf2_no_age, cf3_shuffle]
       shuffle_repeats: 5
     e5b_controlled_retrain:

@@ -1,6 +1,6 @@
 """Single source of truth for global constants, naming contracts, and schemas.
 
-Strictly follows 《实验规范与变量约定_v2.md》（v2.2 最终冻结版）.
+Strictly follows 《实验规范与变量约定_v2.md》（v2.3 最终冻结版）.
 """
 
 from __future__ import annotations
@@ -105,6 +105,14 @@ VAL_ISOLATED_START_BY_HIST: dict[int, str] = {
     14: "2023-12-06",
     30: "2023-12-22",
 }
+VAL_ISOLATED_START_TABLE: dict[tuple[int, int], str] = {
+    (7, 7): "2023-11-29",
+    (14, 7): "2023-12-06",
+    (30, 7): "2023-12-22",
+    (7, 14): "2023-12-06",
+    (14, 14): "2023-12-13",
+    (30, 14): "2023-12-29",
+}
 VAL_ISOLATED_UNIFIED_START: str = "2023-12-22"
 VAL_ISOLATED_START_HIST30_AGE14: str = "2023-12-29"
 
@@ -148,6 +156,10 @@ STATIC_GEE_REQUIRED_BANDS: tuple[str, ...] = (
     "land_frac",
 )
 STATIC_GEE_OPTIONAL_BANDS: tuple[str, ...] = (
+    "lake_cover",
+    "glacier_mask",
+    "era5_valid_frac",
+    "st4_train_max",
     "vod_clim",
     "irrig_frac",
     "cropland_frac",
@@ -161,6 +173,7 @@ SAT_MAX_AGE_DAYS: int = 7
 
 LAND_FRAC_MIN: float = 0.50
 CYGNSS_VALID_RATE_MIN: float = 0.15
+CYGNSS_TRAIN_MIN_RAW_DAYS: int = 274  # ceil(0.15 * 1,826 training calendar days, raw QC-valid obs only)
 SITE_DAILY_MIN_HOURS: int = 18
 SITE_MIN_TRAIN_YEARS: int = 3
 SITE_TEST_VALID_RATE_MIN: float = 0.70
@@ -178,6 +191,8 @@ SIG_DELTA_THRESH: float = 0.50  # Standardized anomaly tendency threshold (sigma
 EVENT_MIN_CONSEC_DAYS: int = 2
 EVENT_MAX_MERGE_GAP_DAYS: int = 1
 EVENT_ONSET_TOL_DAYS: int = 1
+EVENT_FULL_TOL_MAX_LEAD_10D: int = 7  # Day 2..8 true onsets -> max 7d ahead of release (t0+1)
+EVENT_FULL_TOL_MAX_LEAD_7D: int = 4   # Day 2..5 true onsets -> max 4d ahead of release (t0+1)
 GRID_SLICE_MIN_VALID_DAYS: int = 30
 GRID_SLICE_MIN_VALID_PIXELS: int = 50
 EVENT_MIN_POS_NEG_SAMPLES: int = 10
@@ -187,6 +202,7 @@ BOOTSTRAP_BLOCK_DAYS: int = 14
 BOOTSTRAP_BLOCK_DAYS_ROOT: int = 28
 BOOTSTRAP_N: int = 1000
 BOOTSTRAP_N_FINAL: int = 10_000  # Final confirmatory analysis (~125 tail draws at 1.25% tail)
+BOOTSTRAP_MIN_VALID_FRAC: float = 0.95  # Quality warning line (paired with worst-case tail-risk check)
 CI_ALPHA: float = 0.05
 CONFIRMATORY_ALPHA_FWER: float = 0.05
 CONFIRMATORY_N_SEQUENCES: int = 4
@@ -202,7 +218,7 @@ PHYSICAL_BOUNDS: dict[str, tuple[float, float]] = {
     "sm_sat": (SM_MIN_VALID, SM_MAX_VALID_SAT),
     "sm_era5": (SM_MIN_VALID, SM_MAX_VALID_ERA5),
     "sm_smapl4": (SM_MIN_VALID, SM_MAX_VALID_SMAPL4),
-    "tp": (0.0, 500.0),
+    "tp": (0.0, 1000.0),  # Live GEE 8yr 36km max: r3_cn=586.9 mm/day, r2_au=499.3 mm/day
     "t2m": (220.0, 335.0),
     "d2m": (200.0, 325.0),
     "ssrd": (0.0, 500.0),
@@ -214,6 +230,10 @@ PHYSICAL_BOUNDS: dict[str, tuple[float, float]] = {
     "bdod": (0.0, 3.0),
     "lai_clim": (0.0, 12.0),
     "land_frac": (0.0, 1.0),
+    "lake_cover": (0.0, 1.0),
+    "glacier_mask": (0.0, 1.0),
+    "era5_valid_frac": (0.0, 1.0),
+    "st4_train_max": (200.0, 340.0),
 }
 
 # =========================================================================

@@ -1,14 +1,18 @@
 """External Stage-3 NWP daily short-range forecast downloader (ECDS TIGGE & NOAA GFS).
 
-Per v2.2 review revisions:
+Per v2.3 review revisions & ECMWF official ECDS migration guide (462894687):
   - Release time is preserved at (t_0 + 1) 00:00 UTC with full UTC calendar targets [t_0+1 .. t_0+10].
   - Prior-day 12:00 UTC cycles require steps up to 252h (00:00 UTC cycles require 264h).
-  - ECMWF decommissioned the legacy Public Datasets Web-API (`ECMWFDataServer`) on 2026-05-27;
-    TIGGE requests now target the ECMWF Data Store (ECDS) via `cdsapi.Client`
-    (`https://ecds.ecmwf.int/api`, see ECMWF migration guide 462894687).
+  - ECMWF decommissioned the legacy Public Datasets Web-API (`ECMWFDataServer`) on 2026-05-27.
+    ECDS `cdsapi.Client.retrieve(dataset, request, target)` uses:
+      * dataset identifier : `"tigge-forecasts"`
+      * date range syntax  : `"YYYY-MM-DD/YYYY-MM-DD"` (no `/to/` in date range)
+      * separated `(dataset_name, request_payload, target_path)` with no `dataset`/`target` keys inside payload.
   - TIGGE public archive enforces a 48h access delay (offline historical replay only) and
     standardly archives Surface Net Solar Radiation `ssr` (param 176). When using TIGGE `ssr`,
     align ERA5-Land to `met_ssr`; when using NOAA GFS `DSWRF`, align ERA5-Land to `met_ssrd`.
+  - GFS branch generates AWS Open Data URLs; bulk download & full-archive completeness verification
+    remain to be implemented after Batch 0 probes.
 """
 
 from __future__ import annotations
@@ -16,12 +20,13 @@ from __future__ import annotations
 import argparse
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 from configs.constants import DATE_END, DATE_START, NWP_FUT_MAX_STEP_H, REGIONS
 from configs.paths import RAW_SOURCE_DIRS
 
 ECDS_API_URL: str = "https://ecds.ecmwf.int/api"
-ECDS_TIGGE_DATASET: str = "tigge"
+ECDS_TIGGE_DATASET: str = "tigge-forecasts"
 
 VALID_TIGGE_RAD_PARAMS: dict[str, str] = {
     "176": "ssr (Surface net solar radiation, standard TIGGE archive variable -> pair with met_ssr)",
@@ -44,12 +49,11 @@ def build_tigge_request(
     region: str,
     start_date: str,
     end_date: str,
-    target_grib: Path,
     init_time: str = "12:00:00",
     max_step_h: int = NWP_FUT_MAX_STEP_H,
     rad_param: str = "176",
-) -> dict:
-    """Build ECDS CDS-API retrieval dictionary for TIGGE 12 UTC (252h) or 00 UTC (264h) forecasts."""
+) -> dict[str, Any]:
+    """Build clean ECDS CDS-API request payload for `tigge-forecasts` (no `dataset`/`target` keys)."""
     _validate_cycle_horizon(init_time, max_step_h)
     if rad_param not in VALID_TIGGE_RAD_PARAMS:
         raise ValueError(
@@ -59,13 +63,12 @@ def build_tigge_request(
     spec = REGIONS[region]
     lat_min, lat_max = spec.roi_lat
     lon_min, lon_max = spec.roi_lon
-    # Pad bounding box by ~4 deg to cover the +8-pixel U-Net canvas: [North, West, South, East]
     area = [lat_max + 4.0, lon_min - 4.0, lat_min - 4.0, lon_max + 4.0]
     steps = [str(h) for h in range(6, max_step_h + 1, 6)]
+    date_spec = start_date if start_date == end_date else f"{start_date}/{end_date}"
     return {
         "class": "ti",
-        "dataset": ECDS_TIGGE_DATASET,
-        "date": f"{start_date}/to/{end_date}",
+        "date": date_spec,
         "expver": "prod",
         "grid": [0.5, 0.5],
         "levtype": "sfc",
@@ -75,8 +78,28 @@ def build_tigge_request(
         "time": init_time[:5],  # ECDS uses HH:MM (e.g. "12:00")
         "type": "cf",
         "area": area,
-        "target": str(target_grib),
     }
+
+
+def build_tigge_ecds_call(
+    region: str,
+    start_date: str,
+    end_date: str,
+    target_grib: Path,
+    init_time: str = "12:00:00",
+    max_step_h: int = NWP_FUT_MAX_STEP_H,
+    rad_param: str = "176",
+) -> tuple[str, dict[str, Any], str]:
+    """Return separated `(dataset_name, request_payload, target_path)` for `cdsapi.Client.retrieve`."""
+    payload = build_tigge_request(
+        region=region,
+        start_date=start_date,
+        end_date=end_date,
+        init_time=init_time,
+        max_step_h=max_step_h,
+        rad_param=rad_param,
+    )
+    return ECDS_TIGGE_DATASET, payload, str(target_grib)
 
 
 def build_gfs_aws_urls(
@@ -107,30 +130,32 @@ def download_tigge(
     rad_param: str = "176",
     ecds_url: str = ECDS_API_URL,
     dry_run: bool = False,
+    client: Any | None = None,
+    out_dir: Path | None = None,
 ) -> Path:
-    """Submit an ECDS TIGGE retrieval request via modern `cdsapi.Client`."""
-    out_dir = RAW_SOURCE_DIRS["nwp_daily"] / "tigge_ecds" / region
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Submit an ECDS `tigge-forecasts` retrieval request via `cdsapi.Client` (supports mock client)."""
+    target_dir = out_dir or (RAW_SOURCE_DIRS["nwp_daily"] / "tigge_ecds" / region)
+    target_dir.mkdir(parents=True, exist_ok=True)
     cycle_tag = init_time[:2] + "z"
-    target = out_dir / f"tigge_{region}_{cycle_tag}_p{rad_param}_{start_date}_{end_date}.grib2"
-    req = build_tigge_request(
-        region,
-        start_date,
-        end_date,
-        target,
+    target = target_dir / f"tigge_{region}_{cycle_tag}_p{rad_param}_{start_date}_{end_date}.grib2"
+    dataset_name, payload, target_str = build_tigge_ecds_call(
+        region=region,
+        start_date=start_date,
+        end_date=end_date,
+        target_grib=target,
         init_time=init_time,
         max_step_h=max_step_h,
         rad_param=rad_param,
     )
     if dry_run:
-        print("[download_tigge ECDS dry-run]", ecds_url, req)
+        print("[download_tigge ECDS dry-run]", ecds_url, dataset_name, payload, target_str)
         return target
 
-    import cdsapi
+    if client is None:
+        import cdsapi
 
-    client = cdsapi.Client(url=ecds_url)
-    payload = {k: v for k, v in req.items() if k != "target"}
-    client.retrieve(ECDS_TIGGE_DATASET, payload, str(target))
+        client = cdsapi.Client(url=ecds_url)
+    client.retrieve(dataset_name, payload, target_str)
     return target
 
 
@@ -142,7 +167,7 @@ def download_gfs(
     max_step_h: int = NWP_FUT_MAX_STEP_H,
     dry_run: bool = False,
 ) -> list[str]:
-    """Generate (or fetch) NOAA GFS 0.25 deg backup forecast URLs for Batch 0 / Stage 3."""
+    """Generate NOAA GFS 0.25 deg AWS Open Data URLs (actual bulk download to be implemented in Batch 0)."""
     _validate_cycle_horizon(init_time, max_step_h)
     d0 = date.fromisoformat(start_date)
     d1 = date.fromisoformat(end_date)
@@ -163,8 +188,8 @@ def download_gfs(
         return all_urls
 
     raise NotImplementedError(
-        "Use `aws s3 cp --no-sign-request` or byte-range `.idx` subsetting for bulk GFS GRIB2 download "
-        "(NCAR RDA ds084.1 recommended for pre-2021 archive dates)."
+        "GFS bulk download not yet implemented: use `aws s3 cp --no-sign-request` or byte-range `.idx` "
+        "subsetting after Batch 0 verification (NCAR RDA ds084.1 recommended for pre-2021 dates)."
     )
 
 

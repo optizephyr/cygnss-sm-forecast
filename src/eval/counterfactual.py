@@ -1,10 +1,10 @@
 """Experiment 5A (frozen-model temporal sensitivity) & 5B (controlled global-calendar subsampling).
 
 Exp 5A (`slice_type = "cf_mode"`, zero-retrain sensitivity analysis on frozen models):
-  - cf0_orig      : original daily CYGNSS 5-channel sequence
-  - cf1_smap_freq : intersection mask (CYGNSS valid & SMAP valid); reflects both orbit & QC overlap
-  - cf2_no_age    : replace `cyg_age` channel (index 2) with training-set mean constant
-  - cf3_shuffle   : randomly permute T_in history steps (run across multiple seeds)
+  - Covers `g1_cyg` (single-sat) and `g4_cyg_smap` (dual-sat: quantifies frozen dual-sat model
+    sensitivity to CYGNSS temporal perturbations with SMAP & meteorology held fixed).
+  - Resolves channel indices strictly by `FeatureSchema` channel names (refuses to operate on
+    disabled/zeroed slots and never mutates SMAP or meteorology columns).
 
 Exp 5B (`slice_type = "cf_retrain_mode"`, controlled subsampling using GLOBAL calendar indices):
   - apply_fixed_phase_subsampling     : keep every `step_days` starting at `phase_offset` on full axis
@@ -15,7 +15,8 @@ Exp 5B (`slice_type = "cf_retrain_mode"`, controlled subsampling using GLOBAL ca
 
 from __future__ import annotations
 
-from configs.constants import HIST_LEN, SAT_MAX_AGE_DAYS, SEED_DEFAULT
+from configs.constants import HIST_LEN, SAT_MAX_AGE_DAYS, SEED_DEFAULT, sat_channel_names
+from src.data.dataset import FeatureSchema
 from src.data.sat_encoding import encode_satellite_5ch
 
 
@@ -32,26 +33,93 @@ def apply_cf1_smap_freq(
     return encode_satellite_5ch(masked_cyg, valid_land_mask, max_age_days=max_age_days)
 
 
-def apply_cf2_no_age(x_hist_sat, age_mean_const: float, age_channel_idx: int = 2):
-    """Exp 5A (frozen sensitivity): replace satellite age channel with training-set mean constant."""
+def _resolve_target_sat_indices(schema: FeatureSchema, sat: str) -> list[int]:
+    if sat not in schema.active_satellites:
+        raise ValueError(
+            f"Satellite {sat!r} is disabled/zeroed in group={schema.group!r} "
+            f"(active={schema.active_satellites}); refusing to apply Exp 5A perturbation."
+        )
+    target_names = sat_channel_names(sat)
+    return [schema.hist_channels.index(name) for name in target_names]
+
+
+def apply_cf2_no_age(
+    x_hist,
+    age_mean_const: float,
+    *,
+    schema: FeatureSchema | None = None,
+    sat: str = "cyg",
+    age_channel_idx: int | None = None,
+):
+    """Exp 5A (frozen sensitivity): replace ONLY the target satellite's age channel with a constant.
+
+    When `schema` is provided, locates `f"{sat}_age"` by exact channel name (e.g., index 7 in
+    Stage 2/3 fixed dual-satellite slots, index 2 in Stage 1 single-satellite) and refuses to
+    operate on a disabled satellite slot. Without `schema`, refuses tensors wider than 5 channels
+    unless `age_channel_idx` is explicitly supplied.
+    """
     import numpy as np
 
-    out = np.array(x_hist_sat, copy=True)
-    out[..., age_channel_idx] = float(age_mean_const)
+    out = np.array(x_hist, copy=True)
+    if schema is not None:
+        if out.shape[-1] != len(schema.hist_channels):
+            raise ValueError(
+                f"x_hist channel width {out.shape[-1]} != schema hist_channels {len(schema.hist_channels)}"
+            )
+        _resolve_target_sat_indices(schema, sat)
+        idx = schema.hist_channels.index(f"{sat}_age")
+    elif age_channel_idx is not None:
+        idx = int(age_channel_idx)
+    else:
+        if out.shape[-1] != 5:
+            raise ValueError(
+                f"Ambiguous age channel for width {out.shape[-1]} != 5: pass `schema` (preferred) "
+                "or explicit `age_channel_idx` to avoid overwriting SMAP channels."
+            )
+        idx = 2
+
+    out[..., idx] = float(age_mean_const)
     return out
 
 
-def apply_cf3_shuffle(x_hist_sat, seed: int = SEED_DEFAULT):
-    """Exp 5A (frozen sensitivity): shuffle temporal axis (`axis=1` for `(B, T_in, C)`) per sample."""
+def apply_cf3_shuffle(
+    x_hist,
+    seed: int = SEED_DEFAULT,
+    *,
+    schema: FeatureSchema | None = None,
+    sat: str = "cyg",
+    target_channel_indices: list[int] | tuple[int, ...] | None = None,
+):
+    """Exp 5A (frozen sensitivity): permute ONLY the target satellite's 5 channels with ONE shared order.
+
+    Leaves all non-target columns (e.g., SMAP 5 channels and historical meteorology) bit-for-bit intact.
+    """
     import numpy as np
 
-    rng = np.random.default_rng(seed)
-    out = np.array(x_hist_sat, copy=True)
+    out = np.array(x_hist, copy=True)
     if out.ndim != 3:
         raise ValueError(f"Expected (B, T_in, C), got {out.shape}")
+
+    if schema is not None:
+        if out.shape[-1] != len(schema.hist_channels):
+            raise ValueError(
+                f"x_hist channel width {out.shape[-1]} != schema hist_channels {len(schema.hist_channels)}"
+            )
+        cols = _resolve_target_sat_indices(schema, sat)
+    elif target_channel_indices is not None:
+        cols = list(target_channel_indices)
+    else:
+        if out.shape[-1] != 5:
+            raise ValueError(
+                f"Refusing to shuffle all {out.shape[-1]} channels without `schema` or "
+                "`target_channel_indices` (would corrupt SMAP & meteorology columns)."
+            )
+        cols = list(range(5))
+
+    rng = np.random.default_rng(seed)
     for b in range(out.shape[0]):
         perm = rng.permutation(out.shape[1])
-        out[b] = out[b, perm]
+        out[b][:, cols] = out[b][perm][:, cols]
     return out
 
 
@@ -90,15 +158,7 @@ def apply_latest_matched_sparse_hist(
     max_age_days: int = SAT_MAX_AGE_DAYS,
     exclude_center_3x3: bool = False,
 ):
-    """Exp 5B freshness-matched control using GLOBAL calendar base subsampling & lookback reservation.
-
-    1. Extracts strictly causal slice `[lookback_start .. ref_idx]` (zero lookahead past `ref_idx`),
-       reserving `max_age_days` before the `hist_len` window for exact forward-fill & age warm-up.
-    2. Applies base subsampling using GLOBAL calendar indices `(t_global - phase_offset) % step_days == 0`.
-    3. Restores each pixel's most recent valid observation on or before `ref_idx` (within the causal
-       lookback slice) so final `val` and `age` at `ref_idx` match the unperturbed daily series.
-    Returns `(hist_len, 5, H, W)` float32.
-    """
+    """Exp 5B freshness-matched control using GLOBAL calendar base subsampling & lookback reservation."""
     import numpy as np
 
     if step_days < 1:
@@ -119,7 +179,6 @@ def apply_latest_matched_sparse_hist(
     keep_t = ((global_t - phase_offset) % step_days) == 0
     keep_mask = np.broadcast_to(keep_t[:, None, None], (t_sub, h, w)).copy()
 
-    # Force-retain each pixel's latest valid observation on or before ref_idx
     has_any = valid.any(axis=0)
     rev_first = np.argmax(valid[::-1], axis=0)
     last_local_idx = (t_sub - 1) - rev_first

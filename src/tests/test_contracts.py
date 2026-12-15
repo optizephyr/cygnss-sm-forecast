@@ -50,13 +50,20 @@ from configs.constants import (
     VAL_END,
     VAL_ISOLATED_START_BY_HIST,
     VAL_ISOLATED_START_HIST30_AGE14,
+    VAL_ISOLATED_START_TABLE,
     VAL_START,
     build_run_dir_name,
     build_run_id,
     parse_run_id,
 )
 from src.data.dataset import apply_schema_masks, resolve_feature_schema, validate_feature_hygiene
-from src.data.download_nwp import build_gfs_aws_urls, build_tigge_request
+from src.data.download_nwp import (
+    ECDS_TIGGE_DATASET,
+    build_gfs_aws_urls,
+    build_tigge_ecds_call,
+    build_tigge_request,
+    download_tigge,
+)
 from src.models.unet import count_unet_params_analytical, sliding_window_tile_coords
 from src.train.trainer import TrainConfig, prepare_run_dir
 from src.utils.grid import (
@@ -134,12 +141,14 @@ class TestContractGates(unittest.TestCase):
             self.assertNotIn(parse_date("2019-06-25"), common)
             self.assertNotIn(parse_date("2022-08-12"), common)
 
-        # Calibration-isolated validation start dates (age=7 and hist30+age14)
-        for hlen, exp_iso in VAL_ISOLATED_START_BY_HIST.items():
-            iso_dt = val_isolated_start_date(hist_len=hlen, max_age_days=7)
+        # Calibration-isolated validation start dates across all 6 (hist_len, max_age) combinations
+        for (hlen, max_age), exp_iso in VAL_ISOLATED_START_TABLE.items():
+            iso_dt = val_isolated_start_date(hist_len=hlen, max_age_days=max_age)
             self.assertEqual(iso_dt.isoformat(), exp_iso)
-            val_iso = build_valid_ref_dates(split="val", max_lead=10, hist_len=hlen, min_ref_date=iso_dt)
-            self.assertEqual(val_iso[0], iso_dt)
+            if max_age == 7:
+                self.assertEqual(VAL_ISOLATED_START_BY_HIST[hlen], exp_iso)
+                val_iso = build_valid_ref_dates(split="val", max_lead=10, hist_len=hlen, min_ref_date=iso_dt)
+                self.assertEqual(val_iso[0], iso_dt)
         self.assertEqual(
             val_isolated_start_date(hist_len=30, max_age_days=14).isoformat(),
             VAL_ISOLATED_START_HIST30_AGE14,
@@ -157,17 +166,39 @@ class TestContractGates(unittest.TestCase):
         self.assertEqual(train_doy_counts[58], 6)
         self.assertEqual(sum(1 for k, v in train_doy_counts.items() if k != 58 and v == 5), 364)
 
-        # ECDS TIGGE and GFS backup request contracts
-        req = build_tigge_request("r1_us", "2024-08-01", "2024-08-02", Path("/tmp/test.grib2"))
+        # ECDS `tigge-forecasts` 3-argument separation, start/end date format, mock client, and GFS backup
+        ds_name, req, target_str = build_tigge_ecds_call(
+            "r1_us", "2024-08-01", "2024-08-03", Path("/tmp/test.grib2")
+        )
+        self.assertEqual(ds_name, "tigge-forecasts")
+        self.assertEqual(ds_name, ECDS_TIGGE_DATASET)
+        self.assertNotIn("dataset", req)
+        self.assertNotIn("target", req)
+        self.assertEqual(req["date"], "2024-08-01/2024-08-03")
         self.assertEqual(req["time"], "12:00")
         self.assertEqual(req["param"], ["167", "168", "176", "228228"])
         self.assertEqual(req["step"][-1], str(NWP_FUT_MAX_STEP_H))
-        with self.assertRaises(ValueError):
-            build_tigge_request("r1_us", "2024-08-01", "2024-08-02", Path("/tmp/t.grib2"), max_step_h=240)
-        with self.assertRaises(ValueError):
-            build_tigge_request(
-                "r1_us", "2024-08-01", "2024-08-02", Path("/tmp/t.grib2"), init_time="00:00:00", max_step_h=252
+        self.assertEqual(target_str, "/tmp/test.grib2")
+
+        recorded: list[tuple] = []
+
+        class _MockCDSClient:
+            def retrieve(self, dataset, request, target):
+                recorded.append((dataset, request, target))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_p = download_tigge(
+                "r1_us", "2024-08-01", "2024-08-02", client=_MockCDSClient(), out_dir=Path(td)
             )
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0][0], "tigge-forecasts")
+            self.assertEqual(recorded[0][1]["date"], "2024-08-01/2024-08-02")
+            self.assertEqual(recorded[0][2], str(out_p))
+
+        with self.assertRaises(ValueError):
+            build_tigge_request("r1_us", "2024-08-01", "2024-08-02", max_step_h=240)
+        with self.assertRaises(ValueError):
+            build_tigge_request("r1_us", "2024-08-01", "2024-08-02", init_time="00:00:00", max_step_h=252)
         gfs_urls = build_gfs_aws_urls("2024-08-01", init_time="12:00:00", max_step_h=252)
         self.assertEqual(len(gfs_urls), 42)
         self.assertTrue(gfs_urls[-1].endswith("gfs.t12z.pgrb2.0p25.f252"))
@@ -367,7 +398,11 @@ class TestContractGates(unittest.TestCase):
             import numpy as np
 
             from src.data.sat_encoding import encode_satellite_5ch, encode_window_with_latency
-            from src.eval.counterfactual import apply_latest_matched_sparse_hist
+            from src.eval.counterfactual import (
+                apply_cf2_no_age,
+                apply_cf3_shuffle,
+                apply_latest_matched_sparse_hist,
+            )
 
             rng = np.random.default_rng(42)
             z = rng.normal(size=(30, 6, 6)).astype(np.float32)
@@ -421,6 +456,28 @@ class TestContractGates(unittest.TestCase):
             )
             self.assertTrue(np.array_equal(w_25, w_25_pert))
 
+            # Exp 5A channel-name-safe indexing on Stage 2 14-channel dual-sat tensors (cyg_age=7, smap_age=2)
+            sch_dual = resolve_feature_schema("s2", "g4_cyg_smap")
+            sch_smap_only = resolve_feature_schema("s2", "e3a_smap_nofut")
+            x14 = np.arange(2 * 14 * 14, dtype=np.float32).reshape(2, 14, 14)
+            x14_no_age = apply_cf2_no_age(x14, 0.5, schema=sch_dual, sat="cyg")
+            self.assertTrue((x14_no_age[..., 7] == 0.5).all())
+            self.assertTrue(np.array_equal(x14_no_age[..., :7], x14[..., :7]))  # SMAP untouched (incl idx 2)
+            self.assertTrue(np.array_equal(x14_no_age[..., 8:], x14[..., 8:]))  # met untouched
+            x14_shuf = apply_cf3_shuffle(x14, seed=42, schema=sch_dual, sat="cyg")
+            self.assertTrue(np.array_equal(x14_shuf[..., :5], x14[..., :5]))    # SMAP untouched
+            self.assertTrue(np.array_equal(x14_shuf[..., 10:], x14[..., 10:]))  # met untouched
+            self.assertFalse(np.array_equal(x14_shuf[..., 5:10], x14[..., 5:10]))
+            # Refuses disabled satellite slot and refuses ambiguous wide tensors without schema
+            with self.assertRaises(ValueError):
+                apply_cf2_no_age(x14, 0.5, schema=sch_smap_only, sat="cyg")
+            with self.assertRaises(ValueError):
+                apply_cf3_shuffle(x14, seed=42, schema=sch_smap_only, sat="cyg")
+            with self.assertRaises(ValueError):
+                apply_cf2_no_age(x14, 0.5)
+            with self.assertRaises(ValueError):
+                apply_cf3_shuffle(x14, seed=42)
+
     # ------------------------------------------------------------------
     # Gate 5: 物理量级、确定性 AMSR2 换算、前置掩码事件与有向/TOST Bootstrap
     # ------------------------------------------------------------------
@@ -429,7 +486,7 @@ class TestContractGates(unittest.TestCase):
         self.assertEqual(PHYSICAL_BOUNDS["sm_sat"], (0.0, 0.70))
         self.assertEqual(PHYSICAL_BOUNDS["sm_era5"], (0.0, 0.80))
         self.assertEqual(PHYSICAL_BOUNDS["sm_smapl4"], (0.0, 0.90))
-        self.assertEqual(PHYSICAL_BOUNDS["tp"], (0.0, 500.0))
+        self.assertEqual(PHYSICAL_BOUNDS["tp"], (0.0, 1000.0))
         self.assertEqual(PHYSICAL_BOUNDS["t2m"], (220.0, 335.0))
         self.assertEqual(PHYSICAL_BOUNDS["ssrd"], (0.0, 500.0))
         self.assertEqual(PHYSICAL_BOUNDS["ssr"], (0.0, 500.0))
@@ -438,13 +495,21 @@ class TestContractGates(unittest.TestCase):
             import numpy as np
 
             from src.data.stats_fit import convert_amsr2_sm_to_volumetric
-            from src.eval.bootstrap import moving_block_bootstrap_calendar
+            from src.eval.bootstrap import (
+                evaluate_fixed_sequence_leads,
+                locate_sustained_below_threshold_latency,
+                moving_block_bootstrap_calendar,
+            )
             from src.eval.metrics import (
                 binary_event_metrics,
                 daily_abs_precip_error_sum,
+                evaluate_event_warnings_with_opportunities,
                 extract_consecutive_events,
+                four_group_paired_mae_summary,
                 lead_k_hit_rate,
+                paired_mae_diff,
                 pixel_site_aggregate_tendency,
+                summarize_physical_tendency_metrics,
                 threshold_event_with_mask,
             )
             from src.utils.io_zarr import check_physical_bounds
@@ -517,12 +582,157 @@ class TestContractGates(unittest.TestCase):
             self.assertEqual(runs, [(0, 4), (6, 7)])  # idx 2 merges (valid normal), idx 5 breaks (NaN)
             self.assertAlmostEqual(lead_k_hit_rate([3, 1, None, 2], n_eligible_events=4, k_days=2), 0.5, places=5)
 
-            # Daily abs precip error & same-station-subset tendency
+            # Daily abs precip error & same-station + comparable-profile tendency
             self.assertAlmostEqual(float(daily_abs_precip_error_sum([0, 0, 0, 0, 30], [30, 0, 0, 0, 0])), 60.0)
             self.assertAlmostEqual(float(pixel_site_aggregate_tendency([0.20, 0.50], [0.25, np.nan])), 0.05)
+            # Profile composition change on station 0 (shal_10_20 -> shal_20only) excludes station 0
+            tend_prof = float(
+                pixel_site_aggregate_tendency(
+                    [0.20, 0.30],
+                    [0.28, 0.32],
+                    profile_tag_init=["shal_10_20", "shal_10_20"],
+                    profile_tag_fut=["shal_20only", "shal_10_20"],
+                )
+            )
+            self.assertAlmostEqual(tend_prof, 0.02, places=5)
+
+            # Physical tendency requires explicit physical threshold (no silent 0.5 sigma trap)
+            phys_s = summarize_physical_tendency_metrics([0.02, 0.03], [0.02, 0.03], sig_thresh_m3m3=0.015)
+            self.assertAlmostEqual(phys_s["dir_hit_phys_sig"], 1.0, places=5)
+            with self.assertRaises(ValueError):
+                summarize_physical_tendency_metrics([0.02], [0.02], sig_thresh_m3m3=0.0)
+
+            # 4-group paired MAE summary separates Eligible Set E (failure rates) from Joint Set J
+            fg = four_group_paired_mae_summary(
+                pred_a=[0.21, 0.29],
+                pred_b=[0.22, 0.21],
+                pred_c=[0.22, np.nan],
+                pred_d=[0.23, 0.22],
+                obs=[0.20, 0.20],
+            )
+            self.assertEqual(fg["n_eligible"], 2)
+            self.assertEqual(fg["n_joint"], 1)
+            self.assertFalse(fg["full_eligible_estimable"])
+            self.assertAlmostEqual(fg["fail_rates"]["C"], 0.5, places=5)
+            self.assertAlmostEqual(fg["diff_a_minus_b"], -0.010, places=5)
+            self.assertAlmostEqual(fg["diff_c_minus_d"], -0.010, places=5)
+            self.assertAlmostEqual(fg["interaction_cd_minus_ab"], 0.0, places=5)
+            p2 = paired_mae_diff([0.21, 0.30], [0.22, np.nan], [0.20, 0.20])
+            self.assertAlmostEqual(p2["diff_a_minus_b"], -0.010, places=5)
+            self.assertAlmostEqual(p2["fail_rate_b"], 0.5, places=5)
+
+            # Opportunity-table event warnings covering 7 boundary cases (H=10 -> full tol Day 2..8)
+            obs_ev = np.zeros(30, dtype=bool)
+            obs_val = np.ones(30, dtype=bool)
+            obs_ev[10:12] = True  # Event 1 at onset=10
+            obs_ev[18:20] = True  # Event 2 at onset=18 (separated by >1 normal day)
+            # Scheduled releases r=0..25; for Event 1 (onset=10), r=3..9 cover full tol d=2..8 (r=2 gives d=9 censored!)
+            pred_runs = {}
+            # 3 consecutive runs r=6,7,8 warn Event 1 at onset=10 (lead 4,3,2 -> merged into 1 track, earliest lead=4)
+            for r in (6, 7, 8):
+                pe = np.zeros(10, dtype=bool)
+                pe[10 - r : 12 - r] = True
+                pred_runs[r] = (pe, np.ones(10, dtype=bool))
+            # Release r=17 warns Event 2 only 1 day ahead (lead=1 < k=3), plus last-day-only anomaly at idx 9
+            pe17 = np.zeros(10, dtype=bool)
+            pe17[1:3] = True  # global 18..19 (lead=1)
+            pe17[9] = True    # last-day-only anomaly (NOT a 2-day event!)
+            pred_runs[17] = (pe17, np.ones(10, dtype=bool))
+            ev_res = evaluate_event_warnings_with_opportunities(
+                obs_ev, obs_val, list(range(26)), pred_runs, horizon_days=10, k_days=3
+            )
+            self.assertEqual(ev_res["n_true_events_total"], 2)
+            self.assertEqual(ev_res["n_eligible_events"], 2)
+            self.assertEqual(ev_res["n_hits"], 1)  # Event 1 hit at lead 4>=3; Event 2 missed at k=3 (only lead=1)
+            self.assertEqual(ev_res["n_misses"], 1)
+            self.assertAlmostEqual(ev_res["lead_k_hit_rate"], 0.5, places=5)
+            # Single release r=2 only: Event 1 at onset=10 has d=9 (censored at H=10!), never counted as miss
+            ev_cens = evaluate_event_warnings_with_opportunities(
+                obs_ev[:15], obs_val[:15], [2], {}, horizon_days=10, k_days=1
+            )
+            self.assertEqual(ev_cens["n_censored_events"], 1)
+            self.assertEqual(ev_cens["n_eligible_events"], 0)
+            # Earlier release r=2 censored (d=9) while later release r=3 has full opportunity (d=8) -> eligible!
+            ev_recov = evaluate_event_warnings_with_opportunities(
+                obs_ev[:15], obs_val[:15], [2, 3], {}, horizon_days=10, k_days=1
+            )
+            self.assertEqual(ev_recov["n_eligible_events"], 1)
+            self.assertEqual(ev_recov["n_misses"], 1)
+
+            # Bootstrap Gate 1: Ineligible original sample (29 < 30 days) MUST halt immediately
+            res_inelig = moving_block_bootstrap_calendar(
+                60,
+                lambda idx: 0.003 if int(np.sum(idx < 29)) >= 30 else float("nan"),
+                block_days=14,
+                n_resamples=500,
+                seed=42,
+                alpha=0.025,
+                delta=0.002,
+            )
+            self.assertEqual(res_inelig.status, "obs_inestimable")
+            self.assertFalse(res_inelig.improved_above_zero)
+            self.assertFalse(res_inelig.improved_above_delta)
+
+            # Bootstrap Gate 3: Selective missingness (97.01% valid > 95%) caught by worst-case tail check with 0 warnings
+            with warnings.catch_warnings(record=True) as bwlog:
+                warnings.simplefilter("always")
+                res_sel = moving_block_bootstrap_calendar(
+                    60,
+                    lambda idx: float("nan") if int(np.sum(idx < 29)) < 5 else (int(np.sum(idx < 29)) - 4.5) / 1000.0,
+                    block_days=14,
+                    n_resamples=2000,
+                    seed=42,
+                    alpha=0.025,
+                )
+            self.assertEqual(len(bwlog), 0, f"Unexpected warnings in bootstrap Gate 3: {[str(w.message) for w in bwlog]}")
+            self.assertEqual(res_sel.status, "ci_inestimable_tail_risk")
+            self.assertTrue(res_sel.tail_sensitive_to_missing)
+            self.assertFalse(res_sel.improved_above_zero)
+
+            # Tiny missingness (< alpha/2 = 1.25%) with strongly positive draws stays finite and passes cleanly
+            call_cnt = {"n": 0}
+
+            def _rare_miss_positive(idx) -> float:
+                call_cnt["n"] += 1
+                # First call is full_idx (obs_val); make 1 out of 200 resamples NaN (0.5% < 1.25%)
+                if call_cnt["n"] == 2:
+                    return float("nan")
+                return 0.006 + 0.0001 * float(np.mean(idx % 5))
+
+            res_rare = moving_block_bootstrap_calendar(
+                60, _rare_miss_positive, block_days=7, n_resamples=200, seed=7, alpha=0.025, delta=0.002
+            )
+            self.assertEqual(res_rare.status, "ok")
+            self.assertFalse(res_rare.tail_sensitive_to_missing)
+            self.assertTrue(res_rare.improved_above_zero)
+            self.assertTrue(res_rare.improved_above_delta)
+
+            # Fixed-sequence evaluation: Day 1 pass, Day 2 fail, Day 3 pass -> confirmatory_lead_days == 1
+            rng_b = np.random.default_rng(12)
+            pos_s = rng_b.uniform(0.004, 0.008, size=60)
+            zero_s = rng_b.uniform(-0.002, 0.002, size=60)
+            r_d1 = moving_block_bootstrap_calendar(60, lambda idx: float(np.mean(pos_s[idx])), block_days=7, n_resamples=100, alpha=0.025)
+            r_d2 = moving_block_bootstrap_calendar(60, lambda idx: float(np.mean(zero_s[idx])), block_days=7, n_resamples=100, alpha=0.025)
+            r_d3 = moving_block_bootstrap_calendar(60, lambda idx: float(np.mean(pos_s[idx])), block_days=7, n_resamples=100, alpha=0.025)
+            seq = evaluate_fixed_sequence_leads({1: r_d1, 2: r_d2, 3: r_d3})
+            self.assertEqual(seq["confirmatory_lead_days"], 1)
+            self.assertEqual(seq["per_lead_status"][3], "not_tested_after_stop")
+            self.assertFalse(seq["passed_all_tested_leads"])
+
+            # Non-monotonic latency backward scan: 0.0030 -> 0.0015 -> 0.0024 -> 0.0018 (delta=0.002)
+            lat_b = locate_sustained_below_threshold_latency([0, 1, 2, 3], [0.0030, 0.0015, 0.0024, 0.0018], delta=0.002)
+            self.assertEqual(lat_b["boundary_latency"], 3)
+            self.assertEqual(lat_b["status"], "highest_tested_only_no_extrapolation")
+            lat_b2 = locate_sustained_below_threshold_latency(
+                [0, 1, 2, 3], [0.0030, 0.0015, 0.0024, 0.0018], delta=0.002, min_tail_levels=2
+            )
+            self.assertIsNone(lat_b2["boundary_latency"])
+            self.assertEqual(lat_b2["status"], "insufficient_tail_levels")
+            lat_ok = locate_sustained_below_threshold_latency([0, 1, 2, 3], [0.0030, 0.0015, 0.0012, 0.0009], delta=0.002)
+            self.assertEqual(lat_ok["boundary_latency"], 1)
+            self.assertEqual(lat_ok["status"], "localized")
 
             # Directional & TOST Bootstrap: [-0.010, -0.004] is degraded, NOT equivalent!
-            rng_b = np.random.default_rng(12)
             deg_series = rng_b.uniform(-0.010, -0.004, size=60)
             res_deg = moving_block_bootstrap_calendar(
                 n_calendar_days=60,
@@ -531,6 +741,7 @@ class TestContractGates(unittest.TestCase):
                 n_resamples=100,
                 delta=0.002,
             )
+            self.assertEqual(res_deg.status, "ok")
             self.assertTrue(res_deg.significant_two_sided)
             self.assertTrue(res_deg.degraded_below_zero)
             self.assertFalse(res_deg.improved_above_zero)
@@ -546,6 +757,7 @@ class TestContractGates(unittest.TestCase):
                 n_resamples=100,
                 delta=0.002,
             )
+            self.assertEqual(res_eq.status, "ok")
             self.assertTrue(res_eq.equivalent_within_delta)
 
     # ------------------------------------------------------------------
