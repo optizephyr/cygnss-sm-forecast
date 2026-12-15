@@ -136,7 +136,7 @@ function buildEra5MetStack(startStr, endStr) {
   var nDays = endDate.difference(startDate, 'day').round();
   var subCol = era5Col.filterDate(startDate, endDate);
 
-  var emptyMet = ee.Image.constant([0, 0, 0, 0])
+  var emptyMet = ee.Image.constant([0, 0, 0, 0, 0])
     .toFloat()
     .updateMask(ee.Image(0))
     .reproject(spec.proj36km);
@@ -146,7 +146,8 @@ function buildEra5MetStack(startStr, endStr) {
     var dateStr = d.format('yyyyMMdd');
     var dayCol = subCol.filterDate(d, d.advance(1, 'day'));
 
-    var outBands = ee.List(['met_tp', 'met_t2m', 'met_d2m', 'met_ssrd']).map(function(b) {
+    // 同时导出 met_ssrd（向下短波，对接 GFS DSWRF）与 met_ssr（净短波，对接 TIGGE 176）
+    var outBands = ee.List(['met_tp', 'met_t2m', 'met_d2m', 'met_ssrd', 'met_ssr']).map(function(b) {
       return dateStr.cat('__').cat(b);
     });
 
@@ -167,7 +168,8 @@ function buildEra5MetStack(startStr, endStr) {
         var atmRaw = ee.Image.cat([
           img.select('temperature_2m'),
           img.select('dewpoint_temperature_2m'),
-          img.select('surface_solar_radiation_downwards_sum').divide(86400.0).max(0.0)
+          img.select('surface_solar_radiation_downwards_sum').divide(86400.0).max(0.0),
+          img.select('surface_net_solar_radiation_sum').divide(86400.0).max(0.0)
         ]).updateMask(landMask).setDefaultProjection(era5Proj);
 
         var atmBilin = atmRaw.resample('bilinear').reproject(spec.proj36km);

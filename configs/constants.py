@@ -1,11 +1,14 @@
 """Single source of truth for global constants, naming contracts, and schemas.
 
-Strictly follows 《实验规范与变量约定_v2.md》（v2.1 审阅修订版）.
+Strictly follows 《实验规范与变量约定_v2.md》（v2.2 最终冻结版）.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
+from typing import Any
 
 # =========================================================================
 # 1. 空间网格与 U-Net 裁切常量
@@ -103,6 +106,7 @@ VAL_ISOLATED_START_BY_HIST: dict[int, str] = {
     30: "2023-12-22",
 }
 VAL_ISOLATED_UNIFIED_START: str = "2023-12-22"
+VAL_ISOLATED_START_HIST30_AGE14: str = "2023-12-29"
 
 HIST_LEN: int = 14
 HIST_LEN_SWEEP: tuple[int, ...] = (7, 14, 30)
@@ -114,7 +118,7 @@ ERA5_LATENCY_DAYS: int = 5
 NWP_INIT_UTC_HOUR: int = 12  # Prior-day 12:00 UTC cycle available before (t_0 + 1) 00:00 UTC release
 NWP_FUT_MAX_STEP_H: int = 252  # Covers full 10 UTC days [t_0+1 .. t_0+10] from t_0 12:00 UTC
 NWP_HIST_MAX_STEP_H: int = 132  # Covers [t_0-4 .. t_0] from (t_0-5) 12:00 UTC
-LATENCY_GRID_CYGNSS: tuple[int, ...] = (0, 1, 2, 3, 5, 7)
+LATENCY_GRID_CYGNSS: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7)
 LATENCY_GRID_SMAP: tuple[int, ...] = (0, 1, 2)
 
 SMAP_OUTAGE_RANGES: tuple[tuple[str, str], ...] = (
@@ -123,13 +127,34 @@ SMAP_OUTAGE_RANGES: tuple[tuple[str, str], ...] = (
 )
 
 # =========================================================================
-# 3. 质控、标准化、分层与统计常量
+# 3. 质控、标准化、事件规则与统计推断常量
 # =========================================================================
 SM_MIN_VALID: float = 0.0
 SM_MAX_VALID: float = 0.70
+SM_MAX_VALID_SAT: float = 0.70
+SM_MAX_VALID_ERA5: float = 0.80  # Allows ERA5-Land organic soils (>0.70, <=0.80)
+SM_MAX_VALID_SMAPL4: float = 0.90  # Allows SMAP L4 peat/organic soils (>0.70, <=0.90)
 ERA5_ROOT_WEIGHTS: tuple[float, float, float] = (0.07, 0.21, 0.72)
 
+GEE_NODATA_VALUE: float = -9999.0
+GEE_EXPECTED_YEAR_CHUNKS: int = 8
+STATIC_GEE_REQUIRED_BANDS: tuple[str, ...] = (
+    "elev_mean",
+    "elev_std",
+    "sand",
+    "clay",
+    "bdod",
+    "lai_clim",
+    "land_frac",
+)
+STATIC_GEE_OPTIONAL_BANDS: tuple[str, ...] = (
+    "vod_clim",
+    "irrig_frac",
+    "cropland_frac",
+)
+
 CLIM_WINDOW_DAYS: int = 31
+CLIM_MIN_VALID_SAMPLES: int = 3
 ZSCORE_CLIP: float = 5.0
 STD_EPS: float = 1e-6
 SAT_MAX_AGE_DAYS: int = 7
@@ -148,13 +173,25 @@ HEAVY_RAIN_MM: float = 15.0
 DRYDOWN_MAX_FUT_RAIN_MM: float = 2.0
 IRRIG_FRAC_THRESH: float = 0.20
 CROPLAND_FRAC_MIN: float = 0.50
-SIG_DELTA_THRESH: float = 0.50
+SIG_DELTA_THRESH: float = 0.50  # Standardized anomaly tendency threshold (sigma)
+
+EVENT_MIN_CONSEC_DAYS: int = 2
+EVENT_MAX_MERGE_GAP_DAYS: int = 1
+EVENT_ONSET_TOL_DAYS: int = 1
+GRID_SLICE_MIN_VALID_DAYS: int = 30
+GRID_SLICE_MIN_VALID_PIXELS: int = 50
+EVENT_MIN_POS_NEG_SAMPLES: int = 10
 
 QUANTILES: tuple[float, ...] = (0.05, 0.10, 0.20, 0.50, 0.80, 0.90, 0.95)
 BOOTSTRAP_BLOCK_DAYS: int = 14
 BOOTSTRAP_BLOCK_DAYS_ROOT: int = 28
 BOOTSTRAP_N: int = 1000
+BOOTSTRAP_N_FINAL: int = 10_000  # Final confirmatory analysis (~125 tail draws at 1.25% tail)
 CI_ALPHA: float = 0.05
+CONFIRMATORY_ALPHA_FWER: float = 0.05
+CONFIRMATORY_N_SEQUENCES: int = 4
+CONFIRMATORY_ONE_SIDED_ALPHA: float = 0.0125  # 98.75% one-sided lower bound = 97.5% two-sided CI lower end
+PRACTICAL_MAE_DELTA_M3M3: float = 0.002
 
 SEED_DEFAULT: int = 42
 SEEDS_MULTI: tuple[int, ...] = (42, 1024, 2026)
@@ -162,16 +199,28 @@ SEEDS_MULTI: tuple[int, ...] = (42, 1024, 2026)
 # 物理量级强断言边界（第 5 条单元测试）
 PHYSICAL_BOUNDS: dict[str, tuple[float, float]] = {
     "sm": (SM_MIN_VALID, SM_MAX_VALID),
+    "sm_sat": (SM_MIN_VALID, SM_MAX_VALID_SAT),
+    "sm_era5": (SM_MIN_VALID, SM_MAX_VALID_ERA5),
+    "sm_smapl4": (SM_MIN_VALID, SM_MAX_VALID_SMAPL4),
     "tp": (0.0, 500.0),
     "t2m": (220.0, 335.0),
     "d2m": (200.0, 325.0),
     "ssrd": (0.0, 500.0),
+    "ssr": (0.0, 500.0),
+    "elev_mean": (-500.0, 9000.0),
+    "elev_std": (0.0, 3000.0),
+    "sand": (0.0, 100.0),
+    "clay": (0.0, 100.0),
+    "bdod": (0.0, 3.0),
+    "lai_clim": (0.0, 12.0),
+    "land_frac": (0.0, 1.0),
 }
 
 # =========================================================================
 # 4. 特征通道精确名称与严格顺序
 # =========================================================================
 SAT_PREFIXES: tuple[str, ...] = ("cyg", "smap", "amsr2")
+DUAL_SLOT_ORDER: tuple[str, ...] = ("smap", "cyg")  # Fixed slot order for Exp 3/4 equal-width models
 SAT_CHANNEL_SUFFIXES: tuple[str, ...] = (
     "val",
     "mask",
@@ -179,6 +228,7 @@ SAT_CHANNEL_SUFFIXES: tuple[str, ...] = (
     "val_3x3",
     "valid_frac_3x3",
 )
+VALID_RAD_MODES: tuple[str, ...] = ("ssrd", "ssr")
 
 
 def sat_channel_names(sat: str) -> list[str]:
@@ -216,11 +266,26 @@ MET_S2_FEATURE_NAMES: tuple[str, ...] = (
     "met_ssrd_z",
 )
 
+MET_S2_FEATURE_NAMES_SSR: tuple[str, ...] = (
+    "met_log_tp_z",
+    "met_t2m_z",
+    "met_d2m_z",
+    "met_ssr_z",
+)
+
 MET_S3_FEATURE_NAMES: tuple[str, ...] = (
     "nwp_log_tp_z",
     "nwp_t2m_z",
     "nwp_d2m_z",
     "nwp_ssrd_z",
+    "nwp_log_tp_3x3_z",
+)
+
+MET_S3_FEATURE_NAMES_SSR: tuple[str, ...] = (
+    "nwp_log_tp_z",
+    "nwp_t2m_z",
+    "nwp_d2m_z",
+    "nwp_ssr_z",
     "nwp_log_tp_3x3_z",
 )
 
@@ -280,6 +345,8 @@ VALID_GROUPS_BASELINES: tuple[str, ...] = (
     "b3_latest_smap",
     "g0_lead0_cyg",
     "g0_lead0_smap",
+    "g0_lead0_amsr2",
+    "g0_lead0_dual",
 )
 VALID_GROUPS_S12: tuple[str, ...] = (
     "g1_cyg",
@@ -344,32 +411,53 @@ SLICE_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 METRICS_GRID_COLUMNS: tuple[str, ...] = (
-    "run_id", "region", "exp", "stage", "group", "target", "depth", "obj",
-    "model", "seed", "lead", "slice_type", "slice_val", "metric", "value",
-    "n_dates", "n_pixels",
+    "run_id", "cfg_sha256", "region", "exp", "stage", "group", "eval_ref",
+    "depth", "obj", "model", "seed", "variant", "latency_pair",
+    "hist_met_mode", "val_mode", "lead", "slice_type", "slice_val",
+    "metric", "value", "n_dates", "n_pixels",
 )
 
 METRICS_SITE_COLUMNS: tuple[str, ...] = (
-    "run_id", "region", "exp", "stage", "group", "depth", "obj", "model",
-    "seed", "network", "station_id", "root_depth_class", "roi_r", "roi_c",
-    "lead", "slice_type", "slice_val", "acc", "spearman", "mae_state",
-    "mae_phys_delta", "r_delta", "dir_hit_phys_sig", "ubrmse",
-    "roc_auc_dry", "csi_dry", "tpr_dry", "n_valid_days",
+    "run_id", "cfg_sha256", "region", "exp", "stage", "group", "site_ref_mode",
+    "depth", "obj", "model", "seed", "network", "station_id",
+    "root_depth_class", "roi_r", "roi_c", "lead", "slice_type", "slice_val",
+    "acc", "spearman", "mae_state", "mae_phys_delta", "r_delta",
+    "dir_hit_phys_sig", "kge", "ubrmse", "roc_auc_dry", "csi_dry", "tpr_dry",
+    "n_valid_days",
 )
 
 METRICS_PIXEL_SITE_COLUMNS: tuple[str, ...] = (
-    "run_id", "region", "exp", "stage", "group", "depth", "obj", "model",
-    "seed", "network", "pixel_site_id", "root_depth_class", "roi_r", "roi_c",
-    "n_stations_in_pixel", "lead", "slice_type", "slice_val", "acc",
-    "spearman", "mae_state", "mae_phys_delta", "r_delta", "dir_hit_phys_sig",
-    "ubrmse", "roc_auc_dry", "csi_dry", "tpr_dry", "n_valid_days",
+    "run_id", "cfg_sha256", "region", "exp", "stage", "group", "site_ref_mode",
+    "depth", "obj", "model", "seed", "variant", "latency_pair",
+    "hist_met_mode", "val_mode", "network", "pixel_site_id",
+    "root_depth_class", "roi_r", "roi_c", "n_stations_in_pixel", "lead",
+    "slice_type", "slice_val", "acc", "spearman", "mae_state",
+    "mae_phys_delta", "r_delta", "dir_hit_phys_sig", "kge", "ubrmse",
+    "roc_auc_dry", "csi_dry", "tpr_dry", "n_valid_days",
 )
 
 PAIRWISE_SIG_COLUMNS: tuple[str, ...] = (
-    "region", "exp", "stage", "depth", "obj", "model", "lead", "slice_type",
-    "slice_val", "group_a", "group_b", "metric", "diff_a_minus_b", "ci_lo",
-    "ci_hi", "p_value", "p_fdr", "significant_05", "test_method",
+    "region", "exp", "stage", "eval_ref", "depth", "obj", "model",
+    "latency_pair", "hist_met_mode", "variant", "lead", "slice_type",
+    "slice_val", "group_a", "group_b", "run_id_a", "run_id_b",
+    "run_id_c", "run_id_d", "diff_direction", "metric", "diff_value",
+    "ci_lo", "ci_hi", "p_value", "p_fdr", "significant_two_sided",
+    "improved_above_zero", "improved_above_delta", "degraded_below_zero",
+    "below_delta_upper", "equivalent_within_delta", "test_method",
 )
+
+
+def compute_config_sha256(config_payload: dict[str, Any]) -> str:
+    """Compute canonical 64-char SHA-256 hex digest of a resolved run configuration."""
+    canonical = json.dumps(config_payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def build_run_dir_name(run_id: str, cfg_sha256: str | None = None) -> str:
+    """Return directory name `{run_id}__cfg{sha[:8]}` when cfg_sha256 is provided."""
+    if not cfg_sha256:
+        return run_id
+    return f"{run_id}__cfg{cfg_sha256[:8]}"
 
 
 def build_run_id(
@@ -408,9 +496,13 @@ def build_run_id(
     return f"{region}__{exp}__{stage}__{group}__{target}_{depth}__{obj}__{model}__s{seed}"
 
 
-def parse_run_id(run_id: str) -> dict[str, str | int]:
-    """Parse canonical run_id back into structured fields."""
+def parse_run_id(run_id: str) -> dict[str, str | int | None]:
+    """Parse canonical run_id (optionally suffixed with `__cfg{8hex}`) back into structured fields."""
     parts = run_id.split("__")
+    cfg_prefix: str | None = None
+    if len(parts) == 9 and parts[8].startswith("cfg"):
+        cfg_prefix = parts[8][3:]
+        parts = parts[:8]
     if len(parts) != 8 or not parts[7].startswith("s"):
         raise ValueError(f"Malformed run_id: {run_id!r}")
     target, depth = parts[4].split("_", maxsplit=1)
@@ -424,4 +516,5 @@ def parse_run_id(run_id: str) -> dict[str, str | int]:
         "obj": parts[5],
         "model": parts[6],
         "seed": int(parts[7][1:]),
+        "cfg_prefix": cfg_prefix,
     }

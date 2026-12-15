@@ -61,19 +61,30 @@ def write_zarr_array(
     return ds
 
 
-def check_physical_bounds(kind: str, values: Any, *, allow_nan: bool = True) -> None:
-    """Raise ValueError if finite physical values violate contract bounds (Contract Test #5)."""
+def check_physical_bounds(
+    kind: str,
+    values: Any,
+    *,
+    allow_nan: bool = True,
+    allow_all_nan: bool = False,
+) -> None:
+    """Raise ValueError if finite values violate bounds, contain +/-Inf, or are unexpectedly all-NaN."""
     import numpy as np
 
     if kind not in PHYSICAL_BOUNDS:
         raise ValueError(f"Unknown physical kind {kind!r}; expected one of {tuple(PHYSICAL_BOUNDS)}")
 
     arr = np.asarray(values, dtype=np.float64)
+    if np.isinf(arr).any():
+        raise ValueError(f"{kind} contains infinite values")
+
     finite_mask = np.isfinite(arr)
     if not allow_nan and not finite_mask.all():
         raise ValueError(f"{kind} contains non-finite values")
     if not finite_mask.any():
-        return
+        if allow_all_nan:
+            return
+        raise ValueError(f"{kind} contains no finite values (all NaN)")
 
     lo, hi = PHYSICAL_BOUNDS[kind]
     vmin = float(np.min(arr[finite_mask]))

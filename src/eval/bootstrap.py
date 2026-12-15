@@ -1,13 +1,15 @@
 """Statistical significance tests: full-calendar Moving Block Bootstrap & paired Wilcoxon test.
 
-Per v2.1 review revisions:
+Per v2.2 review revisions:
   - `moving_block_bootstrap_calendar` resamples contiguous date blocks on the COMPLETE calendar
     axis (never dropping NaN dates prior to blocking) and recomputes arbitrary nonlinear statistics
-    (e.g., per-pixel temporal correlation, paired differences, 2x2 interaction differences) inside
-    each resample.
-  - Supports 14-day default block length (`BOOTSTRAP_BLOCK_DAYS`) and 28-day root-zone sensitivity
-    block length (`BOOTSTRAP_BLOCK_DAYS_ROOT`).
-  - `moving_block_bootstrap_diff` is retained ONLY for complete-grid daily mean metrics.
+    inside each resample.
+  - Explicitly separates two-sided difference, directional improvement (`ci_lo > 0` / `ci_lo > delta`),
+    directional degradation (`ci_hi < 0`), below-threshold upper bound (`ci_hi < delta`, which may
+    include degradation), and symmetric TOST equivalence (`tost_lo > -delta and tost_hi < delta` on
+    the exact `(1 - 2 * tost_alpha)` two-sided interval).
+  - Supports confirmatory 4-sequence one-sided alpha = 0.0125 (`alpha=0.025` equal-tailed two-sided
+    CI -> 98.75% one-sided lower bound) and `BOOTSTRAP_N_FINAL = 10_000`.
 """
 
 from __future__ import annotations
@@ -23,8 +25,23 @@ class BootstrapDiffResult:
     diff_a_minus_b: float
     ci_lo: float
     ci_hi: float
-    significant_05: bool
+    tost_lo: float
+    tost_hi: float
+    alpha: float
+    tost_alpha: float
+    delta: float
+    significant_two_sided: bool
+    improved_above_zero: bool
+    improved_above_delta: bool
+    degraded_below_zero: bool
+    below_delta_upper: bool
+    equivalent_within_delta: bool
     n_valid_resamples: int = BOOTSTRAP_N
+
+    @property
+    def significant_05(self) -> bool:
+        """Backwards-compatible alias for two-sided difference flag (check directional fields for gain)."""
+        return self.significant_two_sided
 
 
 def moving_block_bootstrap_calendar(
@@ -34,28 +51,21 @@ def moving_block_bootstrap_calendar(
     n_resamples: int = BOOTSTRAP_N,
     alpha: float = CI_ALPHA,
     seed: int = SEED_DEFAULT,
-    null_value: float = 0.0,
+    delta: float = 0.0,
+    tost_alpha: float = 0.05,
 ) -> BootstrapDiffResult:
     """Moving Block Bootstrap on a COMPLETE calendar axis recomputing a nonlinear statistic per draw.
 
-    Args:
-        n_calendar_days: Length of the complete contiguous calendar axis (including missing/masked days).
-        stat_fn: Callable taking a 1D integer index array `idx` of length `n_calendar_days` and
-            returning the scalar statistic (e.g., spatial median of paired pixel MAE differences,
-            or 2x2 interaction `(E_C - E_D) - (E_A - E_B)`). Stratified masks must be applied inside
-            `stat_fn` AFTER indexing by `idx`.
-        block_days: Contiguous block length in calendar days (14 default; 28 for root-zone check).
-        n_resamples: Number of bootstrap draws.
-        alpha: Two-sided significance level (0.05 -> 95% CI).
-        seed: Random seed.
-        null_value: Reference threshold for significance check (default 0.0, or practical delta).
+    Convention: positive `stat_fn` values represent IMPROVEMENT (e.g., `MAE_SMAP - MAE_Dual > 0`).
+    For the 4 confirmatory sequences (overall one-sided FWER=0.05 -> per-sequence one-sided
+    alpha=0.0125), pass `alpha=0.025` so `ci_lo` is the exact one-sided 98.75% lower bound.
     """
     import numpy as np
 
     if n_calendar_days < block_days:
-        raise ValueError(
-            f"n_calendar_days ({n_calendar_days}) < block_days ({block_days})"
-        )
+        raise ValueError(f"n_calendar_days ({n_calendar_days}) < block_days ({block_days})")
+    if delta < 0.0:
+        raise ValueError(f"delta must be >= 0, got {delta}")
 
     full_idx = np.arange(n_calendar_days, dtype=np.int64)
     obs_val = float(stat_fn(full_idx))
@@ -72,22 +82,53 @@ def moving_block_bootstrap_calendar(
 
     valid_samples = samples[np.isfinite(samples)]
     if len(valid_samples) == 0:
+        nan = float("nan")
         return BootstrapDiffResult(
             diff_a_minus_b=obs_val,
-            ci_lo=float("nan"),
-            ci_hi=float("nan"),
-            significant_05=False,
+            ci_lo=nan,
+            ci_hi=nan,
+            tost_lo=nan,
+            tost_hi=nan,
+            alpha=alpha,
+            tost_alpha=tost_alpha,
+            delta=delta,
+            significant_two_sided=False,
+            improved_above_zero=False,
+            improved_above_delta=False,
+            degraded_below_zero=False,
+            below_delta_upper=False,
+            equivalent_within_delta=False,
             n_valid_resamples=0,
         )
 
     ci_lo = float(np.quantile(valid_samples, alpha / 2.0))
     ci_hi = float(np.quantile(valid_samples, 1.0 - alpha / 2.0))
-    sig = (ci_lo > null_value) or (ci_hi < null_value)
+    # Level-`tost_alpha` TOST corresponds to the equal-tailed (1 - 2*tost_alpha) CI
+    tost_lo = float(np.quantile(valid_samples, tost_alpha))
+    tost_hi = float(np.quantile(valid_samples, 1.0 - tost_alpha))
+
+    sig_two = (ci_lo > 0.0) or (ci_hi < 0.0)
+    imp_zero = ci_lo > 0.0
+    imp_delta = ci_lo > delta
+    deg_zero = ci_hi < 0.0
+    below_delta = (delta > 0.0) and (ci_hi < delta)
+    equiv_delta = (delta > 0.0) and (tost_lo > -delta) and (tost_hi < delta)
+
     return BootstrapDiffResult(
         diff_a_minus_b=obs_val,
         ci_lo=ci_lo,
         ci_hi=ci_hi,
-        significant_05=bool(sig),
+        tost_lo=tost_lo,
+        tost_hi=tost_hi,
+        alpha=alpha,
+        tost_alpha=tost_alpha,
+        delta=delta,
+        significant_two_sided=bool(sig_two),
+        improved_above_zero=bool(imp_zero),
+        improved_above_delta=bool(imp_delta),
+        degraded_below_zero=bool(deg_zero),
+        below_delta_upper=bool(below_delta),
+        equivalent_within_delta=bool(equiv_delta),
         n_valid_resamples=int(len(valid_samples)),
     )
 
@@ -99,13 +140,9 @@ def moving_block_bootstrap_diff(
     n_resamples: int = BOOTSTRAP_N,
     alpha: float = CI_ALPHA,
     seed: int = SEED_DEFAULT,
+    delta: float = 0.0,
 ) -> BootstrapDiffResult:
-    """Calendar-axis Moving Block Bootstrap for daily-mean differences (preserves NaN calendar slots).
-
-    NOTE: Only appropriate when the target metric is a simple mean of daily scalars. For temporal
-    correlations (ACC / r_delta), KGE, CSI, or spatial-median paired pixel differences, use
-    `moving_block_bootstrap_calendar` instead.
-    """
+    """Calendar-axis Moving Block Bootstrap for daily-mean differences (preserves NaN calendar slots)."""
     import numpy as np
 
     a = np.asarray(daily_metric_a, dtype=np.float64)
@@ -126,6 +163,7 @@ def moving_block_bootstrap_diff(
         n_resamples=n_resamples,
         alpha=alpha,
         seed=seed,
+        delta=delta,
     )
 
 

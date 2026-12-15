@@ -1,31 +1,78 @@
-# 实验 1-5 批处理配置清单（严格对齐《实验设计_v2_36km.md》与《实验规范与变量约定_v2.md》v2.1 审阅修订版）
+# 实验 1-5 批处理配置清单（严格对齐《实验设计_v2_36km.md》与《实验规范与变量约定_v2.md》v2.2 最终冻结版）
 project:
   name: cygnss_36km_sm_forecast
-  version: "2.1"
+  version: "2.2"
   default_seed: 42
   multi_seeds: [42, 1024, 2026]
   primary_research_question: "在相同气象、静态条件与配对样本上，向已有 SMAP 预报体系加入 CYGNSS 的边际增益与有效提前期"
+  radiation_mode: ssrd  # 正式训练全阶段锁定单一物理定义（ssrd 对应 GFS；若改用 TIGGE 176 须全链路切为 ssr）
   calibration_isolation:
     cygnss_calib_end: "2023-11-15"
-    unified_isolated_val_start: "2023-12-22"
+    unified_isolated_val_start_age7: "2023-12-22"
+    unified_isolated_val_start_hist30_age14: "2023-12-29"
+
+primary_confirmatory_spec:
+  region: r1_us
+  model: encdec_lstm
+  hist_len: 14
+  eval_scope: cyg_valid_common
+  eval_ref: era5
+  independent_site_ref: ismn_dual_track  # 物理量(ERA5还原)与标准化距平双轨参照
+  consistency_ref: smapl4
+  seed_aggregation: average_3seed_predictions_then_pixel_mae_then_spatial_median_paired_diff
+  error_gain_direction: smap_minus_dual_positive_is_improvement
+  confirmatory_sequences:
+    - id: H1
+      depth: surf
+      scenario: no_fut_met
+      diff: e3a_smap_nofut_minus_e3b_dual_nofut
+    - id: H2
+      depth: root
+      scenario: no_fut_met
+      diff: e3a_smap_nofut_minus_e3b_dual_nofut
+    - id: H3
+      depth: surf
+      scenario: with_fut_met
+      diff: g2_smap_minus_g4_cyg_smap
+    - id: H4
+      depth: root
+      scenario: with_fut_met
+      diff: g2_smap_minus_g4_cyg_smap
+  fwer_one_sided_alpha: 0.05
+  per_sequence_one_sided_alpha: 0.0125   # 单侧 98.75% 下界 = 等尾双侧 97.5% CI 下端
+  sequential_from_day: 1
+  bootstrap_n_final: 10000
+  descriptive_practical_delta_m3m3: 0.002
+  sensitivity_rel_mae_pct: 2.0
+
+event_warning_spec:
+  min_consecutive_days: 2
+  max_merge_valid_normal_gap_days: 1
+  onset_tolerance_days: 1
+  require_release_le_true_onset: true
+  same_run_confirmation_only: true
+  boundary_censored_policy: report_separately_never_count_as_miss
+  physical_sig_direction_thresh: train_median_abs_dtheta_by_depth_lead
+  physical_sig_direction_sensitivity_m3m3: 0.01
+  primary_warning_metrics: [lead_k_hit_rate, onset_lead_days, daily_tpr, daily_fpr, daily_csi]
 
 batches:
   batch_0_probe:
-    description: "单日真文件探针：核验 AMSR2 百分数单位、CYGNSS 变量与行偏移、TIGGE 短波字段与 12Z 252h 覆盖率、GEE DAILY_AGGR 日界"
+    description: "第 0 批真实数据探针：核验 AMSR2 单位、CYGNSS 变量与行偏移、ECDS TIGGE/GFS 2018-2026 完整率、GEE 双短波与地面合格像元数"
     regions: [r1_us]
-    checks: [amsr2_units, cygnss_schema_offset, tigge_rad_and_252h, era5_gee_vs_cds, insitu_depths]
+    checks: [amsr2_units, cygnss_schema_offset, nwp_ecds_gfs_completeness_252h, era5_gee_vs_cds_rad, insitu_pixel_counts]
   batch_1_mvp:
-    description: "R1 美南 MVP 闭环：共同样本 SMAP/CYGNSS/双星与 4 类基线（实验 1、2），隔离验证选模核验，实验 3 主 2x2 + 补充 4 组与实验 5A"
+    description: "R1 训练集/验证集试跑与 MVP 闭环：实验 1–3 与 5A，验证固定槽位全零、未来气象不变性及隔离验证选模"
     regions: [r1_us]
     experiments: [e1, e2, e3, e5]
     models: [baseline, lgbm, lstm, encdec_lstm]
   batch_2_operational_upgrade:
-    description: "R1 美南准业务延迟模拟与模型升级：实验 4（00Z 发布 + 12Z 252h NWP + 双星延迟网格）+ 实验 5B 重训对照 + base_ch=16 U-Net + EncDecEALSTM 概率头"
+    description: "R1 实验 4 双轨延迟模拟与实验 5B 重训对照 + base_ch=16 U-Net + EncDecEALSTM 概率头"
     regions: [r1_us]
     experiments: [e1, e3, e4, e5]
     models: [unet, ealstm, encdec_ealstm, encdec_ealstm_q]
   batch_3_cross_region:
-    description: "R2 澳大利亚（配 OzNet）与 R3 中国中东部/华南横向扩展"
+    description: "R2（配 OzNet）与 R3（无地面站网）跨区域重复验证（本地重训）"
     regions: [r2_au, r3_cn]
     experiments: [e1, e2, e3, e4, e5]
     models: [baseline, lgbm, lstm, encdec_lstm, unet, encdec_ealstm, encdec_ealstm_q]
@@ -41,8 +88,8 @@ experiments:
       era5: [surf, shal, root]
     eval_targets_frozen:
       era5: [surf, shal, root]
-      smapl4: [surf, root]      # SPL4SMGP v8 仅取表层与根区（另含 sm_profile，无 7-28 cm 浅层）
-      ismn: [surf, shal, root]  # USCRN/SCAN 50cm 代理与 100cm 完整剖面分报
+      smapl4: [surf, root]      # SPL4SMGP v8 另含 sm_profile，无 7-28 cm 浅层
+      ismn: [surf, shal, root]  # 双轨物理/距平参照，3 类剖面（100cm/50cm/OzNet 90cm）分报
     primary_objective: y
     auxiliary_objectives: [dy_phys, dy, y0]
     eval_scopes: [regional_all, cyg_valid_common, both_valid_today]
@@ -56,6 +103,8 @@ experiments:
       - b3_latest_smap
       - g0_lead0_cyg
       - g0_lead0_smap
+      - g0_lead0_amsr2
+      - g0_lead0_dual
       - g1_cyg
       - g2_smap
       - g3_amsr2
@@ -64,17 +113,18 @@ experiments:
 
   e2:
     stage: s1
-    description: "重访空窗与强降水后条件分层检验（复用 e1 & e3 测试输出，0 额外训练）"
+    description: "重访空窗与强降水后条件分层检验（复用 e1 & e3 输出，统一误差差 = SMAP - 双星）"
     reuse_from: [e1, e3]
-    primary_comparison: [g4_cyg_smap, g2_smap]
+    primary_comparison_smap_minus_dual: [g2_smap, g4_cyg_smap]
     groups: [g1_cyg, g2_smap, g4_cyg_smap]
     slices: [smap_age, post_storm, delta_mag]
     smap_age_condition: "all_bins_require_age_cyg_eq_0_plus_2d_crosstab"
 
   e3:
     stage: s2
-    description: "阶段二：主 2x2（固定 SMAP）+ 补充 4 组解耦未来气象与 CYGNSS 边际增益 + 四维物理梯度（Day 1-10）"
+    description: "阶段二：固定双星槽位（14/7/9, 417,409 参数）主 2x2 + 补充 4 组 + 第 9 组 AMSR2 单产品对照（Day 1-10）"
     hist_len: 14
+    fixed_dual_sat_slots: true
     leads: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     train_target:
       era5: [surf, shal, root]
@@ -89,23 +139,20 @@ experiments:
       B_dual_nofut: e3b_dual_nofut
       C_smap_fut: g2_smap
       D_dual_fut: g4_cyg_smap
-    supplementary_groups:
+    supplementary_factorial_groups:
       - e3s1_histmet_only
       - e3s2_histmet_cyg
       - g_nosat
       - g1_cyg
-      - g3_amsr2
-    effective_lead_rule:
-      sequential_from_day: 1
-      positive_gain_ci_lo_gt: 0.0
-      practical_delta_m3m3: 0.002
+    standalone_single_product_group: g3_amsr2
     models: [lgbm, encdec_lstm, encdec_ealstm, encdec_ealstm_q]
     slices: [all, smm_q, vod_q, elev_std_bin, irrig_crop]
 
   e4:
     stage: s3
-    description: "阶段三：假设延迟离线准业务模拟（00Z 发布 + 12Z 252h NWP + 双星独立延迟网格 + 降水误差传播诊断）"
+    description: "阶段三：固定双星槽位（15/8/12, 421,505 参数）双轨假设延迟模拟（适配重训主实验 + 零延迟冻结压力测试）"
     hist_len: 14
+    fixed_dual_sat_slots: true
     release_utc_hour: 0
     nwp_init_utc_hour: 12
     nwp_fut_max_step_h: 252
@@ -113,18 +160,11 @@ experiments:
     era5_latency_days: 5
     hist_met_first_9d_source: era5_land
     hist_met_last_5d_modes: [fixed_old_12z_12_132h, rolling_daily_12z_12_36h]
-    latency_grid_cygnss_days: [0, 1, 2, 3, 5, 7]
+    latency_experiment_tracks: [adapted_retrain_primary, frozen_zero_latency_stress]
+    max_age_primary_curve_days: 7
+    max_age_sensitivity_curve_days: 14
+    latency_grid_cygnss_days: [0, 1, 2, 3, 4, 5, 6, 7]
     latency_grid_smap_days: [0, 1, 2]
-    representative_latency_pairs:
-      - [0, 0]
-      - [0, 1]
-      - [1, 1]
-      - [2, 1]
-      - [3, 1]
-      - [5, 1]
-      - [1, 2]
-      - [2, 2]
-      - [3, 2]
     leads: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     train_target:
       era5: [surf, shal, root]
@@ -143,7 +183,7 @@ experiments:
 
   e5:
     stage: s1
-    description: "实验 5A 冻结模型时间敏感性分析 + 实验 5B 整段日历定相位降频重训对照"
+    description: "实验 5A 冻结模型时间敏感性分析 + 实验 5B 全局日历定相位降频重训对照"
     e5a_frozen_sensitivity:
       freeze_from: [e1, e3]
       source_group: g1_cyg

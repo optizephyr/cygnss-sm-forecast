@@ -1,6 +1,6 @@
 """Unified UTC calendar axis, causal sample indexing, validation isolation, and leap-day DOY mapping.
 
-Strictly follows 《实验规范与变量约定_v2.md》（v2.1 审阅修订版） Section 二.
+Strictly follows 《实验规范与变量约定_v2.md》（v2.2 最终冻结版）.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from configs.constants import (
     DATE_START,
     ERA5_LATENCY_DAYS,
     HIST_LEN,
+    HIST_LEN_SWEEP,
     NWP_FUT_MAX_STEP_H,
     NWP_HIST_MAX_STEP_H,
     NWP_INIT_UTC_HOUR,
@@ -80,21 +81,17 @@ def val_isolated_start_date(
     For ref_date t_0, hist_dates[0] = t_0 - (hist_len - 1), and causal forward-fill can reach back
     `max_age_days` before hist_dates[0]. Requiring (t_0 - (hist_len - 1) - max_age_days) >= calib_end + 1
     yields t_0 >= calib_end + hist_len + max_age_days:
-      - hist_len=7,  max_age=7 -> 2023-11-29
-      - hist_len=14, max_age=7 -> 2023-12-06
-      - hist_len=30, max_age=7 -> 2023-12-22
+      - hist_len=7,  max_age=7  -> 2023-11-29
+      - hist_len=14, max_age=7  -> 2023-12-06
+      - hist_len=30, max_age=7  -> 2023-12-22
+      - hist_len=30, max_age=14 -> 2023-12-29
     """
     return parse_date(calib_end) + timedelta(days=hist_len + max_age_days)
 
 
 @dataclass(frozen=True)
 class SampleDates:
-    """Exact causal date bundle keyed by reference observation day t_0.
-
-    Release time is (t_0 + 1) 00:00 UTC. To satisfy `available_time <= release_time` while preserving
-    full UTC calendar target days [t_0 + 1 .. t_0 + max_lead], operational NWP uses the prior-day
-    12:00 UTC initialization cycle (t_0 12:00 UTC, steps 12..252h for 10 days).
-    """
+    """Exact causal date bundle keyed by reference observation day t_0."""
 
     ref_date: date
     hist_dates: tuple[date, ...]
@@ -122,8 +119,6 @@ def build_sample_dates(
     target_dates = tuple(t0 + timedelta(days=lead) for lead in range(1, max_lead + 1))
     bg_date = t0 - timedelta(days=latency_days)
 
-    # Prior-day 12:00 UTC run (t_0 12Z) reaches 12 + 24*max_lead hours (252h for 10d).
-    # Prior-day 00:00 UTC run (t_0 00Z) reaches 24 + 24*max_lead hours (264h for 10d).
     offset_h = 24 - nwp_init_utc_hour
     nwp_fut_init_date = t0
     nwp_hist_init_date = t0 - timedelta(days=latency_days)
@@ -150,12 +145,12 @@ def build_valid_ref_dates(
     exclude_outage_ranges: tuple[tuple[str, str], ...] = (),
     min_ref_date: str | date | None = None,
 ) -> list[date]:
-    """Generate valid ref_date list respecting split boundaries and causal lookback rules.
+    """Generate valid ref_date list respecting split boundaries, causal lookback, and outages.
 
-    - train: hist_dates[0] >= TRAIN_START AND ref_date + max_lead <= TRAIN_END
-    - val / test: ref_date >= split_start (causal lookback allowed) AND ref_date + max_lead <= split_end
-    - Optional `min_ref_date` supports calibration-isolated validation selection (e.g., 2023-12-22).
-    - Optional outage filter removes ref_dates whose hist window overlaps >7 days of a known long outage.
+    Outage exclusion threshold is `overlap_days >= min(hist_len, 8)` so that:
+      - hist_len=7 excludes 7/7-day full-outage windows (train 7d: 1,744; 10d: 1,741)
+      - hist_len=14 excludes >=8d overlaps (train 7d: 1,727; 10d: 1,724)
+      - hist_len=30 excludes >=8d overlaps (train 7d: 1,679; 10d: 1,676)
     """
     bounds = {
         "train": (parse_date(TRAIN_START), parse_date(TRAIN_END)),
@@ -171,6 +166,7 @@ def build_valid_ref_dates(
     min_dt = parse_date(min_ref_date) if min_ref_date is not None else None
 
     parsed_outages = [(parse_date(s), parse_date(e)) for s, e in exclude_outage_ranges]
+    outage_thresh = min(hist_len, 8)
     valid: list[date] = []
 
     for t0 in date_range(split_start, split_end):
@@ -186,15 +182,44 @@ def build_valid_ref_dates(
         if last_target > split_end:
             continue
 
-        # Exclude sample if >7 consecutive days inside hist window overlap a known long outage
         skip = False
         for out_s, out_e in parsed_outages:
             overlap_s = max(hist_start, out_s)
             overlap_e = min(t0, out_e)
-            if (overlap_e - overlap_s).days + 1 > 7:
+            if (overlap_e - overlap_s).days + 1 >= outage_thresh:
                 skip = True
                 break
         if not skip:
             valid.append(t0)
 
     return valid
+
+
+def build_common_window_ref_dates(
+    split: str,
+    max_lead: int,
+    hist_lens: tuple[int, ...] = HIST_LEN_SWEEP,
+    exclude_outage_ranges: tuple[tuple[str, str], ...] = (),
+    min_ref_date: str | date | None = None,
+) -> list[date]:
+    """Return exact sorted intersection of valid ref_dates across multiple history window lengths.
+
+    Note: Under `overlap_days >= min(hist_len, 8)` with SMAP outages, this intersection is strictly
+    smaller than the 30-day window alone (7d: 1,677 vs 1,679; 10d: 1,674 vs 1,676) because dates
+    covering exactly the first 7 days of an outage are dropped by hist_len=7 but kept by hist_len=30.
+    """
+    if not hist_lens:
+        raise ValueError("hist_lens must be non-empty")
+    sets = [
+        set(
+            build_valid_ref_dates(
+                split=split,
+                max_lead=max_lead,
+                hist_len=hl,
+                exclude_outage_ranges=exclude_outage_ranges,
+                min_ref_date=min_ref_date,
+            )
+        )
+        for hl in hist_lens
+    ]
+    return sorted(set.intersection(*sets))
