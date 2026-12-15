@@ -44,7 +44,7 @@ from configs.constants import (
     SM_MIN_VALID,
 )
 from configs.paths import RAW_SOURCE_DIRS, processed_region_dir
-from src.data.ingest_gee import _atomic_update_zarr
+from src.data.ingest_gee import _atomic_update_zarr, _check_smapl4_source_conflict
 from src.utils.io_zarr import check_physical_bounds
 from src.utils.time_utils import date_range
 
@@ -267,8 +267,9 @@ def _aggregate_layer_4x4(
     keep = valid_frac >= min_valid_frac - 1e-12
     out[keep] = (block_sum[keep] / n_valid_sub[keep]).astype(np.float32)
 
-    # Track whether any valid 9km subpixel inside a kept 36km block exceeded 0.90 (HDF5 valid_max metadata)
-    has_gt090 = (blocks_ok & (blocks > 0.90)).any(axis=(1, 3)) & keep
+    # Track whether any valid 3-hourly 9km value (in an 8-step complete pixel) inside a kept 36km block exceeded 0.90
+    gt090_9km = (valid_3h & (arr > 0.90)).any(axis=0) & daily_ok
+    has_gt090 = gt090_9km.reshape(h36, 4, w36, 4).any(axis=(1, 3)) & keep
     return out, valid_frac.astype(np.float32), has_gt090.astype(np.uint8)
 
 
@@ -423,6 +424,7 @@ def ingest_smapl4_native_dir(
     strict_completeness: bool = True,
     max_all_nan_days: int = 0,
     allowed_missing_dates: set[str] | None = None,
+    force_smapl4_source_switch: bool = False,
 ) -> dict[str, Any]:
     """Aggregate native 9 km SPL4SMGP v008 files (HDF5 or regional NC4) into `target_daily.zarr` atomically."""
     import numpy as np
@@ -430,6 +432,11 @@ def ingest_smapl4_native_dir(
     src_dir = Path(src_dir)
     out_dir = Path(out_dir or processed_region_dir(region))
     out_dir.mkdir(parents=True, exist_ok=True)
+    _check_smapl4_source_conflict(
+        out_dir / "target_daily.zarr",
+        "native_nsidc_4x4",
+        force_switch=force_smapl4_source_switch,
+    )
 
     files = sorted(list(src_dir.rglob("*.h5")) + list(src_dir.rglob("*.nc4")))
     if not files:
@@ -508,7 +515,7 @@ def ingest_smapl4_native_dir(
             "n_unique_dates_read": len(processed_dates),
             "n_all_nan_days_read": len(all_nan_dates),
             "n_36km_px_gt090": gt090_px,
-            "n_36km_blocks_any_9km_gt090": int(root_gt090_flag.sum()) if var == "smapl4_sm_root" else 0,
+            "n_36km_blocks_any_3h_gt090": int(root_gt090_flag.sum()) if var == "smapl4_sm_root" else 0,
             "finite_fraction": round(float(np.isfinite(arr).mean()), 6),
         }
 
@@ -520,7 +527,12 @@ def ingest_smapl4_native_dir(
         "smapl4_root_gt090_flag": (
             root_gt090_flag,
             "uint8",
-            {"description": "1 where any valid 9km subpixel in the 4x4 block exceeded 0.90 m3/m3 (HDF5 valid_max)"},
+            {
+                "description": (
+                    "1 where any valid 3-hourly 9km subpixel value in the 4x4 block exceeded 0.90 m3/m3 "
+                    "(HDF5 valid_max)"
+                )
+            },
         ),
     }
     _atomic_update_zarr(
@@ -558,6 +570,11 @@ def main() -> None:
     p_in.add_argument("--out-dir", type=Path, default=None)
     p_in.add_argument("--allow-partial-days", action="store_true")
     p_in.add_argument("--max-all-nan-days", type=int, default=0)
+    p_in.add_argument(
+        "--force-smapl4-source-switch",
+        action="store_true",
+        help="Explicitly allow replacing an existing GEE SMAP L4 dataset with native 4x4.",
+    )
 
     args = parser.parse_args()
     if args.cmd == "download":
@@ -576,6 +593,7 @@ def main() -> None:
             out_dir=args.out_dir,
             strict_completeness=not args.allow_partial_days,
             max_all_nan_days=args.max_all_nan_days,
+            force_smapl4_source_switch=args.force_smapl4_source_switch,
         )
 
 

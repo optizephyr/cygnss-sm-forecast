@@ -19,14 +19,14 @@
 
 1. **EASE-Grid 2.0 (`EPSG:6933`) 投影与严格嵌套两阶段静态聚合**：
    * 全部脚本使用实测等价的 OGC WKT 配合 `crsTransform` 锁定精确 `canvas` 网格（`r1_us: 55×146`、`r2_au: 102×133`、`r3_cn: 78×73`）。
-   * 经 GEE 全画布实测，90 m DEM 与 250 m SoilGrids（原生投影实测为 `World_Mollweide`）直接聚合至 36 km 会触发 `Reprojection output too large`；`cygnss_01_static.js` 改为严格 36×36 嵌套中间等面积网格（$\Delta x_{\text{mid}} = 36032.220840584 / 36 = 1000.89502335\;\text{m}$）：先以 `STAGE = 'step1_export_mid_assets'` 用 `Float64` + 中心化二阶矩导出中间 Asset（DEM 保留块内方差，误差实测 `< 0.09 m`；SoilGrids 原生 250 m 先求公共掩码，误差实测 `< 0.002%`），完成后切至 `STAGE = 'step2_export_static_36km'` 导出最终 36 km GeoTIFF。
+   * 经 GEE 全画布实测，90 m DEM 与 250 m SoilGrids（原生投影实测为 `World_Mollweide`）直接聚合至 36 km 会触发 `Reprojection output too large`；`cygnss_01_static.js` 改为严格 36×36 嵌套中间等面积网格（$\Delta x_{\text{mid}} = 36032.220840584 / 36 = 1000.89502335\;\text{m}$）：先以 `STAGE = 'step1_export_mid_assets'` 用 `Float64` + 中心化二阶矩导出中间 Asset（DEM 保留块内方差，抽样样区实测误差 `< 0.09 m`；SoilGrids 原生 250 m 先求公共掩码，抽样样区实测误差 `< 0.008%`），完成后切至 `STAGE = 'step2_export_static_36km'` 导出最终 36 km GeoTIFF。
 2. **陆地覆盖率、冻土与植被覆盖度加权 LAI**：
    * `land_frac`、`lake_cover`、`glacier_mask` 直接来自官方 `ECMWF/ERA5_LAND/STATIC`（海面置 `0` 参与 36 km 分母）；
-   * 实测表明 `r3_cn` 中 `glacier_mask = 0` 但深层土温存在多年低于 `0°C` 的像元（`r1_us / r2_au` 为 `0`），因此额外导出**严格训练集时段**深层土温最大值 `st4_train_max` 作为冻土辅助筛查指标（不可直接等同多年冻土真实分布，正式掩码须叠加独立多年冻土图核验）；
+   * 实测表明 `r3_cn` 中 `glacier_mask = 0` 但深层土温存在多年低于 `0°C` 的像元（`r1_us / r2_au` 为 `0`），因此额外导出**严格训练集时段**各原生像元 5 年最高深层土温的 36 km 空间均值 `st4_train_max`（$\operatorname{Mean}_{36\text{km}}[\max_t T_{\text{st4},i}]$），用作冻土辅助筛查指标（不可直接等同多年冻土真实分布，正式掩码须叠加独立多年冻土图核验）；
    * `lai_clim` 修正为高低植被覆盖度加权 `cvh * lai_hv + cvl * lai_lv`（原直接相加在 `r1_us / r3_cn` 高估近 1 倍）。
 3. **ERA5-Land / SMAP L4 工程上限与气象重采样统一**：
    * 实测证实三区 `era5_sm_*` 在有机土区可达 `0.766 m³/m³`（真实 `r3_cn` y8 36 km 文件实测 86 天超过 `0.70`、最高 `0.7466`），ERA5-Land 8 年原生日降水可达 `618 mm/day`（36 km 空间均值上界 `587 mm/day`）；SMAP L4 真实原生 `.h5` 与 GEE 均实测存在 `0.909–0.932 m³/m³` 根区输出（高于文件属性 `valid_max = 0.90`）。脚本与本地入库已同步将工程上限设为 `sm_era5 ≤ 0.80`、`sm_smapl4 ≤ 1.0`（并记录 `> 0.90` 标志供敏感性检验）、`tp ≤ 1000 mm/day`。
    * 实测发现默认双线性重采样存在尺度依赖，且结果与强制原生分辨率插值存在明显差异；为统一气象强迫与土壤湿度的空间代表性，新版 `cygnss_02_era5_land.js` 全部 5 个气象波段统一采用显式陆地掩码加权 `reduceResolution(mean)`，同时归档 `met_ssrd` 与 `met_ssr` 以适配 GFS / TIGGE 双短波口径。
 4. **显式缺失值与强门禁入库**：
    * 全部 GeoTIFF 统一采用 `.unmask({value: -9999, sameFootprint: false}).toFloat()` + `formatOptions: {noData: -9999}`；
-   * 正式模式下 `make ingest-gee REGION={region}` 强制校验 `EPSG:6933` 投影、显式 `noData = -9999`、11 静态波段、5 气象波段、8 文件 / 2,923 唯一日期 / 零重复 / 零未声明整日全 `NaN`，并采用临时目录原子替换保护已有 Zarr（复用经实测无零值污染的旧版 `era5_target` 需显式传 `--allow-legacy-era5-target`）。
+   * 正式模式下 `make ingest-gee REGION={region}` 强制校验 `EPSG:6933` 投影、显式 `noData = -9999`、11 静态波段、5 气象波段、8 文件 / 2,923 唯一日期 / 零重复 / 零未声明整日全 `NaN`，且默认跳过 GEE `smapl4_*.tif`（防误覆盖原生 4×4；启用 GEE 方案 B 须显式传 `--smapl4-source gee`，跨源替换须传 `--force-smapl4-source-switch`）；复用经实测无零值污染的旧版 `era5_target` 需显式传 `--allow-legacy-era5-target`。

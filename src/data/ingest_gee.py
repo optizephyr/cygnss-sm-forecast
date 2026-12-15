@@ -118,6 +118,7 @@ def _atomic_update_zarr(
     *,
     preserve_existing: bool = True,
     group_attrs: dict[str, Any] | None = None,
+    arrays_to_delete: tuple[str, ...] = (),
 ) -> None:
     """Stage Zarr writes into a temp directory and atomically swap into place."""
     zarr_path = Path(zarr_path)
@@ -132,6 +133,9 @@ def _atomic_update_zarr(
         else:
             grp = open_zarr_group(tmp_path, mode="w")
 
+        for stale_name in arrays_to_delete:
+            if stale_name in grp:
+                del grp[stale_name]
         for name, (data, dtype, attrs) in arrays_to_write.items():
             write_zarr_array(grp, name, data, dtype=dtype, attrs=attrs)
         if group_attrs:
@@ -151,6 +155,24 @@ def _atomic_update_zarr(
         if tmp_path.exists():
             shutil.rmtree(tmp_path, ignore_errors=True)
         raise
+
+
+def _check_smapl4_source_conflict(
+    zarr_path: Path,
+    target_source: str,
+    *,
+    force_switch: bool = False,
+) -> None:
+    """Refuse silent SMAP L4 source overwrites (e.g. GEE overwriting native 4x4) unless explicitly forced."""
+    if not Path(zarr_path).exists():
+        return
+    grp = open_zarr_group(zarr_path, mode="r")
+    existing = grp.attrs.get("smapl4_source")
+    if existing and existing != target_source and not force_switch:
+        raise ValueError(
+            f"{zarr_path}: existing SMAP L4 source is {existing!r}, refusing to overwrite with "
+            f"{target_source!r} (pass --force-smapl4-source-switch to replace explicitly)."
+        )
 
 
 def ingest_static(
@@ -268,6 +290,9 @@ def _ingest_daily_stack(
     allowed_missing_dates: set[str] | None = None,
     require_explicit_nodata: bool = True,
     schema_version: str = PREPROCESS_SCHEMA_VERSION,
+    extra_group_attrs: dict[str, Any] | None = None,
+    extra_var_attrs: dict[str, Any] | None = None,
+    arrays_to_delete: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Validate and atomically stack yearly multi-band GEE GeoTIFFs (`yyyyMMdd__var`) onto the 2,923-day axis."""
     import numpy as np
@@ -385,14 +410,20 @@ def _ingest_daily_stack(
             gt090_mask = np.isfinite(data) & (data > 0.90)
             diag["n_px_gt090"] = int(gt090_mask.sum())
             diag["n_days_gt090"] = int(gt090_mask.any(axis=(1, 2)).sum())
+        if extra_var_attrs:
+            diag.update(extra_var_attrs)
         diagnostics[var] = diag
         payload[var] = (data, "float32", diag)
 
+    g_attrs: dict[str, Any] = {"region": region, "preprocess_schema_version": schema_version}
+    if extra_group_attrs:
+        g_attrs.update(extra_group_attrs)
     _atomic_update_zarr(
         zarr_path,
         payload,
         preserve_existing=True,
-        group_attrs={"region": region, "preprocess_schema_version": schema_version},
+        group_attrs=g_attrs,
+        arrays_to_delete=arrays_to_delete,
     )
     print(
         f"[ingest_daily] Wrote {active_vars} ({n_days} days, {total_bands_read} bands from {len(tif_paths)} files) "
@@ -412,13 +443,19 @@ def run_ingest(
     out_dir: Path | None = None,
     skip_missing: bool = False,
     require_smapl4: bool = False,
+    smapl4_source: str = "none",
+    force_smapl4_source_switch: bool = False,
     strict_completeness: bool = True,
     allow_legacy_schema: bool = False,
     allow_legacy_era5_target: bool = False,
     max_all_nan_days: int = 0,
     allowed_missing_dates: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Ingest all GEE GeoTIFF products for a region with strict schema/completeness gates and atomic Zarr writes."""
+    """Ingest GEE GeoTIFF products for a region with strict schema/completeness gates and source isolation."""
+    if smapl4_source not in ("none", "gee"):
+        raise ValueError(f"Unsupported smapl4_source={smapl4_source!r}; expected 'none' or 'gee'")
+    effective_smapl4_source = "gee" if require_smapl4 else smapl4_source
+
     src = src_dir or gee_region_dir(region)
     out = out_dir or processed_region_dir(region)
     out.mkdir(parents=True, exist_ok=True)
@@ -472,23 +509,37 @@ def run_ingest(
         )
 
     smapl4_tifs = sorted(src.glob(f"smapl4_{region}_*.tif"))
-    if smapl4_tifs or require_smapl4:
+    if effective_smapl4_source == "gee":
+        target_zarr = out / "target_daily.zarr"
+        _check_smapl4_source_conflict(
+            target_zarr,
+            "gee_area_weighted",
+            force_switch=force_smapl4_source_switch,
+        )
         report["smapl4"] = _ingest_daily_stack(
             region=region,
             tif_paths=smapl4_tifs,
             var_names=("smapl4_sm_surf", "smapl4_sm_root"),
-            zarr_path=out / "target_daily.zarr",
+            zarr_path=target_zarr,
             bound_kinds={"smapl4_sm_surf": "sm_smapl4", "smapl4_sm_root": "sm_smapl4"},
             strict_completeness=strict_completeness,
             max_all_nan_days=max_all_nan_days,
             allowed_missing_dates=allowed_missing_dates,
             require_explicit_nodata=not allow_legacy_schema,
             schema_version="legacy_v1" if allow_legacy_schema else PREPROCESS_SCHEMA_VERSION,
+            extra_group_attrs={"smapl4_source": "gee_area_weighted"},
+            extra_var_attrs={"source": "gee_smapl4_area_weighted"},
+            arrays_to_delete=("smapl4_root_gt090_flag",),
+        )
+    elif smapl4_tifs:
+        print(
+            f"[run_ingest] Found {len(smapl4_tifs)} GEE SMAP L4 GeoTIFF(s) in {src}, intentionally skipped "
+            "(smapl4_source='none' protects native 4x4 SMAP L4; pass --smapl4-source gee to ingest GEE Option B)."
         )
     else:
         print(
-            f"[run_ingest] SMAP L4 GeoTIFFs not found in {src}; skipped "
-            "(pass --require-smapl4 to enforce, or ingest native NSIDC SPL4SMGP v8 via smap_l4_native)."
+            f"[run_ingest] SMAP L4 GeoTIFFs skipped (smapl4_source='none'; "
+            "use smap_l4_native for Option A native 4x4 or pass --smapl4-source gee for Option B)."
         )
 
     return report
@@ -500,9 +551,20 @@ def main() -> None:
     parser.add_argument("--src-dir", type=Path, default=None)
     parser.add_argument("--skip-missing", action="store_true", help="Skip missing required product groups.")
     parser.add_argument(
+        "--smapl4-source",
+        choices=["none", "gee"],
+        default="none",
+        help="Whether to ingest GEE SMAP L4 Option B GeoTIFFs (default: 'none' to protect native 4x4 SMAP L4).",
+    )
+    parser.add_argument(
         "--require-smapl4",
         action="store_true",
-        help="Require GEE SMAP L4 GeoTIFFs to be present (optional by default).",
+        help="Alias for --smapl4-source gee (requires GEE SMAP L4 GeoTIFFs).",
+    )
+    parser.add_argument(
+        "--force-smapl4-source-switch",
+        action="store_true",
+        help="Explicitly allow replacing an existing SMAP L4 dataset from a different source.",
     )
     parser.add_argument(
         "--allow-partial-years",
@@ -531,6 +593,8 @@ def main() -> None:
         src_dir=args.src_dir,
         skip_missing=args.skip_missing,
         require_smapl4=args.require_smapl4,
+        smapl4_source=args.smapl4_source,
+        force_smapl4_source_switch=args.force_smapl4_source_switch,
         strict_completeness=not args.allow_partial_years,
         allow_legacy_schema=args.allow_legacy_schema,
         allow_legacy_era5_target=args.allow_legacy_era5_target,

@@ -16,7 +16,7 @@ check-env:
 	$(PYTHON) -c "import torch, lightgbm, zarr, rasterio, pyproj, xarray; from configs.paths import summary; print(summary()); print('Torch:', torch.__version__, 'CUDA:', torch.cuda.is_available(), 'MPS:', torch.backends.mps.is_available())"
 
 test:
-	$(PYTHON) -m pytest src/tests/test_contracts.py
+	$(PYTHON) -m unittest discover -s src/tests -v
 
 lint:
 	uv run ruff check configs src

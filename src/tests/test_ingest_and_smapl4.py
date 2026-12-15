@@ -361,17 +361,24 @@ class TestIngestGeeContracts(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 run_ingest(region, src_dir=empty_src, out_dir=out_dir, skip_missing=True, require_smapl4=True)
 
-    def test_real_legacy_r3_cn_static_rejected_in_formal_mode(self) -> None:
+    def test_real_r3_cn_static_matches_schema_contract(self) -> None:
         real_src = REPO_ROOT / "data/raw/gee_exports/cygnss_36km_r3_cn"
-        if not (real_src / "static_r3_cn.tif").is_file():
-            self.skipTest("Real legacy static_r3_cn.tif not present")
+        tif_path = real_src / "static_r3_cn.tif"
+        if not tif_path.is_file():
+            self.skipTest("Real static_r3_cn.tif not present")
+        with rasterio.open(tif_path) as src:
+            is_formal = src.count >= 11 and src.nodata is not None and abs(float(src.nodata) - GEE_NODATA_VALUE) < 1e-3
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "out"
             out_dir.mkdir()
-            with self.assertRaises(ValueError):
-                ingest_static("r3_cn", real_src, out_dir)
-            rep = ingest_static("r3_cn", real_src, out_dir, allow_legacy_schema=True)
-            self.assertEqual(rep["schema_version"], "legacy_v1")
+            if is_formal:
+                rep = ingest_static("r3_cn", real_src, out_dir)
+                self.assertEqual(rep["schema_version"], PREPROCESS_SCHEMA_VERSION)
+            else:
+                with self.assertRaises(ValueError):
+                    ingest_static("r3_cn", real_src, out_dir)
+                rep = ingest_static("r3_cn", real_src, out_dir, allow_legacy_schema=True)
+                self.assertEqual(rep["schema_version"], "legacy_v1")
 
 
 class TestSmapL4Native4x4(unittest.TestCase):
@@ -405,10 +412,11 @@ class TestSmapL4Native4x4(unittest.TestCase):
         surf[:, 0:4, 0:4] = 0.30
         root[:, 0, 0] = 0.40
 
-        # Cell (0, 1): surf has only 1/16 valid (0.30), root has 16/16 valid with 1 subpixel = 0.925 (>0.90)
+        # Cell (0, 1): surf has only 1/16 valid (0.30), root has 16/16 valid with 1 subpixel having
+        # a SINGLE 3h step = 0.93 and remaining 7 steps = 0.30 (9km daily mean = 0.37875 <= 0.90!) -> r_flag MUST be 1!
         surf[:, 0, 4] = 0.30
-        root[:, 0:4, 4:8] = 0.82
-        root[:, 0, 4] = 0.925
+        root[:, 0:4, 4:8] = 0.30
+        root[0, 0, 4] = 0.93
 
         # Cell (0, 2): 8/16 valid for both, EXCEPT 1 subpixel in surf misses 1 of 8 steps -> drops to 7/16 -> masked!
         surf[:, 0:2, 8:12] = 0.25
@@ -423,7 +431,9 @@ class TestSmapL4Native4x4(unittest.TestCase):
         self.assertTrue(np.isnan(r36[0, 0]))
 
         self.assertTrue(np.isnan(s36[0, 1]))
-        expected_r1 = (15 * 0.82 + 0.925) / 16.0
+        sub_mean = (0.93 + 7 * 0.30) / 8.0
+        expected_r1 = (15 * 0.30 + sub_mean) / 16.0
+        self.assertLess(expected_r1, 0.90)
         self.assertAlmostEqual(float(r36[0, 1]), expected_r1, places=5)
         self.assertEqual(int(s_flag[0, 1]), 0)
         self.assertEqual(int(r_flag[0, 1]), 1)
@@ -523,6 +533,93 @@ class TestSmapL4Native4x4(unittest.TestCase):
             write_day(src_dir, "20230716", surf_val=-9999.0, root_val=-9999.0)
             with self.assertRaises(ValueError):
                 ingest_smapl4_native_dir(region, src_dir, out_dir=out_dir, strict_completeness=False)
+
+    def test_smapl4_source_isolation_prevents_silent_gee_overwrite(self) -> None:
+        region = "r3_cn"
+        h_c, w_c = REGIONS[region].canvas_shape
+        sl = region_9km_slice(region)
+        x_glob = GRID_X0_M + (np.arange(SMAPL4_9KM_NCOLS, dtype=np.float64) + 0.5) * SMAPL4_9KM_CELL_M
+        y_glob = GRID_Y0_M - (np.arange(SMAPL4_9KM_NROWS, dtype=np.float64) + 0.5) * SMAPL4_9KM_CELL_M
+        x_reg = x_glob[sl.cols[0] : sl.cols[1]].astype(np.float32)
+        y_reg = y_glob[sl.rows[0] : sl.rows[1]].astype(np.float32)
+        all_dates = date_range(DATE_START, DATE_END)
+        idx = next(i for i, d in enumerate(all_dates) if d.isoformat() == "2023-07-15")
+
+        with tempfile.TemporaryDirectory() as td:
+            native_dir, gee_dir, out_dir = Path(td) / "native", Path(td) / "gee", Path(td) / "out"
+            native_dir.mkdir()
+            gee_dir.mkdir()
+            out_dir.mkdir()
+
+            # 1. Ingest native 4x4 SMAP L4 (root=0.925 at (0,0), flag=1)
+            for ts in SMAPL4_EXPECTED_UTC_TIMESTAMPS:
+                fp = native_dir / f"SMAP_L4_SM_gph_20230715T{ts}_Vv8010_001.{region}.nc4"
+                s = np.full(sl.shape, 0.30, dtype=np.float32)
+                r = np.full(sl.shape, 0.40, dtype=np.float32)
+                r[0:4, 0:4] = 0.925
+                with h5py.File(fp, "w") as f:
+                    f.create_dataset("x", data=x_reg)
+                    f.create_dataset("y", data=y_reg)
+                    grp = f.create_group("Geophysical_Data")
+                    grp.create_dataset("sm_surface", data=s).attrs["_FillValue"] = np.float32(-9999.0)
+                    grp.create_dataset("sm_rootzone", data=r).attrs["_FillValue"] = np.float32(-9999.0)
+
+            ingest_smapl4_native_dir(region, native_dir, out_dir=out_dir, strict_completeness=False)
+
+            # 2. Drop a GEE smapl4 GeoTIFF (root=0.25) into gee_dir and run default run_ingest (smapl4_source='none')
+            gee_sm = np.full((h_c, w_c), 0.25, dtype=np.float32)
+            _write_test_tif(
+                gee_dir / f"smapl4_{region}_y5.tif",
+                region,
+                [("20230715__smapl4_sm_surf", gee_sm), ("20230715__smapl4_sm_root", gee_sm)],
+            )
+            run_ingest(region, src_dir=gee_dir, out_dir=out_dir, skip_missing=True, strict_completeness=False)
+
+            z = zarr.open_group(str(out_dir / "target_daily.zarr"), mode="r")
+            self.assertEqual(z.attrs["smapl4_source"], "native_nsidc_4x4")
+            self.assertAlmostEqual(float(z["smapl4_sm_root"][idx, 0, 0]), 0.925, places=4)
+            self.assertIn("smapl4_root_gt090_flag", z)
+
+            # 3. Requesting smapl4_source='gee' without force flag MUST fail (refuse silent cross-source overwrite)
+            with self.assertRaises(ValueError):
+                run_ingest(
+                    region,
+                    src_dir=gee_dir,
+                    out_dir=out_dir,
+                    skip_missing=True,
+                    smapl4_source="gee",
+                    strict_completeness=False,
+                )
+
+            # 4. Explicit force_smapl4_source_switch=True switches source cleanly and removes stale native flag
+            run_ingest(
+                region,
+                src_dir=gee_dir,
+                out_dir=out_dir,
+                skip_missing=True,
+                smapl4_source="gee",
+                force_smapl4_source_switch=True,
+                strict_completeness=False,
+            )
+            z2 = zarr.open_group(str(out_dir / "target_daily.zarr"), mode="r")
+            self.assertEqual(z2.attrs["smapl4_source"], "gee_area_weighted")
+            self.assertEqual(z2["smapl4_sm_root"].attrs["source"], "gee_smapl4_area_weighted")
+            self.assertAlmostEqual(float(z2["smapl4_sm_root"][idx, 0, 0]), 0.25, places=4)
+            self.assertNotIn("smapl4_root_gt090_flag", z2)
+
+            # 5. Reverse native ingest without force flag MUST also refuse overwriting GEE source
+            with self.assertRaises(ValueError):
+                ingest_smapl4_native_dir(region, native_dir, out_dir=out_dir, strict_completeness=False)
+            ingest_smapl4_native_dir(
+                region,
+                native_dir,
+                out_dir=out_dir,
+                strict_completeness=False,
+                force_smapl4_source_switch=True,
+            )
+            z3 = zarr.open_group(str(out_dir / "target_daily.zarr"), mode="r")
+            self.assertEqual(z3.attrs["smapl4_source"], "native_nsidc_4x4")
+            self.assertIn("smapl4_root_gt090_flag", z3)
 
     def test_real_native_hdf5_granule_slice_if_present(self) -> None:
         h5_path = REPO_ROOT / "data/raw/smap_l4_v8/SMAP_L4_SM_gph_20230715T013000_Vv8010_001.h5"
