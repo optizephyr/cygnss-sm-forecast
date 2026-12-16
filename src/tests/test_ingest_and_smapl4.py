@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import h5py
 import numpy as np
@@ -17,7 +18,6 @@ from configs.constants import (
     DATE_END,
     DATE_START,
     GEE_NODATA_VALUE,
-    GRID_CELL_M,
     GRID_X0_M,
     GRID_Y0_M,
     PREPROCESS_SCHEMA_VERSION,
@@ -86,6 +86,42 @@ def _write_test_tif(
             dst.write(arr.astype(np.float32), idx)
             if desc is not None:
                 dst.set_band_description(idx, desc)
+
+
+def _write_gee_smapl4_day(src: Path, region: str) -> None:
+    img = np.full(REGIONS[region].canvas_shape, 0.25, dtype=np.float32)
+    _write_test_tif(
+        src / f"smapl4_{region}_y5.tif",
+        region,
+        [("20230715__smapl4_sm_surf", img), ("20230715__smapl4_sm_root", img)],
+    )
+
+
+def _write_native_day(
+    dst_dir: Path,
+    region: str,
+    ymd: str,
+    *,
+    surf_val: float = 0.30,
+    root_val: float = 0.40,
+    root_peak: float | None = None,
+) -> None:
+    sl = region_9km_slice(region)
+    x = GRID_X0_M + (np.arange(*sl.cols) + 0.5) * SMAPL4_9KM_CELL_M
+    y = GRID_Y0_M - (np.arange(*sl.rows) + 0.5) * SMAPL4_9KM_CELL_M
+    surf = np.full(sl.shape, surf_val, dtype=np.float32)
+    root = np.full(sl.shape, root_val, dtype=np.float32)
+    surf[:4, 4:8] = -9999.0  # ocean fill block
+    if root_peak is not None:
+        root[:4, :4] = root_peak
+    for ts in SMAPL4_EXPECTED_UTC_TIMESTAMPS:
+        fp = dst_dir / f"SMAP_L4_SM_gph_{ymd}T{ts}_Vv8010_001.{region}.nc4"
+        with h5py.File(fp, "w") as f:
+            f.create_dataset("x", data=x.astype(np.float32))
+            f.create_dataset("y", data=y.astype(np.float32))
+            grp = f.create_group("Geophysical_Data")
+            for name, data in (("sm_surface", surf), ("sm_rootzone", root)):
+                grp.create_dataset(name, data=data).attrs["_FillValue"] = np.float32(-9999.0)
 
 
 class TestIngestGeeContracts(unittest.TestCase):
@@ -408,8 +444,10 @@ class TestSmapL4Native4x4(unittest.TestCase):
         surf = np.full((8, 4, 12), np.nan, dtype=np.float32)
         root = np.full((8, 4, 12), np.nan, dtype=np.float32)
 
-        # Cell (0, 0): surf has 16/16 valid (0.30), root has only 1/16 valid (0.40) -> keep surf, mask root!
+        # Cell (0, 0): surf has 15/16 valid (0.30), root has only 1/16 valid (0.40).
         surf[:, 0:4, 0:4] = 0.30
+        surf[0, 0, 0] = 0.93
+        surf[1, 0, 0] = np.nan  # incomplete subpixel in an otherwise valid block
         root[:, 0, 0] = 0.40
 
         # Cell (0, 1): surf has only 1/16 valid (0.30), root has 16/16 valid with 1 subpixel having
@@ -421,6 +459,7 @@ class TestSmapL4Native4x4(unittest.TestCase):
         # Cell (0, 2): 8/16 valid for both, EXCEPT 1 subpixel in surf misses 1 of 8 steps -> drops to 7/16 -> masked!
         surf[:, 0:2, 8:12] = 0.25
         surf[0, 0, 8] = np.nan
+        surf[0, 0, 9] = 0.93  # complete subpixel in a rejected block
         root[:, 0:2, 8:12] = 0.35
 
         s36, r36, s_flag, r_flag = aggregate_smapl4_day_4x4_with_flags(
@@ -428,6 +467,7 @@ class TestSmapL4Native4x4(unittest.TestCase):
         )
         self.assertEqual(s36.shape, (1, 3))
         self.assertAlmostEqual(float(s36[0, 0]), 0.30, places=5)
+        self.assertEqual(int(s_flag[0, 0]), 0)
         self.assertTrue(np.isnan(r36[0, 0]))
 
         self.assertTrue(np.isnan(s36[0, 1]))
@@ -439,6 +479,7 @@ class TestSmapL4Native4x4(unittest.TestCase):
         self.assertEqual(int(r_flag[0, 1]), 1)
 
         self.assertTrue(np.isnan(s36[0, 2]))  # 7/16 < 50%
+        self.assertEqual(int(s_flag[0, 2]), 0)
         self.assertAlmostEqual(float(r36[0, 2]), 0.35, places=5)  # 8/16 == 50%
         self.assertEqual(int(r_flag[0, 2]), 0)
 
@@ -473,28 +514,6 @@ class TestSmapL4Native4x4(unittest.TestCase):
 
     def test_native_end_to_end_ingest_atomic_and_all_nan_guard(self) -> None:
         region = "r3_cn"
-        sl = region_9km_slice(region)
-        x_glob = GRID_X0_M + (np.arange(SMAPL4_9KM_NCOLS, dtype=np.float64) + 0.5) * SMAPL4_9KM_CELL_M
-        y_glob = GRID_Y0_M - (np.arange(SMAPL4_9KM_NROWS, dtype=np.float64) + 0.5) * SMAPL4_9KM_CELL_M
-        x_reg = x_glob[sl.cols[0] : sl.cols[1]].astype(np.float32)
-        y_reg = y_glob[sl.rows[0] : sl.rows[1]].astype(np.float32)
-
-        def write_day(dst_dir: Path, ymd: str, surf_val: float, root_val: float, gt090: bool = False) -> None:
-            for ts in SMAPL4_EXPECTED_UTC_TIMESTAMPS:
-                fp = dst_dir / f"SMAP_L4_SM_gph_{ymd}T{ts}_Vv8010_001.{region}.nc4"
-                s = np.full(sl.shape, surf_val, dtype=np.float32)
-                r = np.full(sl.shape, root_val, dtype=np.float32)
-                if gt090:
-                    r[0:4, 0:4] = 0.92
-                s[0:4, 4:8] = -9999.0  # ocean fill block
-                with h5py.File(fp, "w") as f:
-                    f.create_dataset("x", data=x_reg)
-                    f.create_dataset("y", data=y_reg)
-                    grp = f.create_group("Geophysical_Data")
-                    ds_s = grp.create_dataset("sm_surface", data=s)
-                    ds_r = grp.create_dataset("sm_rootzone", data=r)
-                    ds_s.attrs["_FillValue"] = np.float32(-9999.0)
-                    ds_r.attrs["_FillValue"] = np.float32(-9999.0)
 
         with tempfile.TemporaryDirectory() as td:
             src_dir, out_dir = Path(td) / "native", Path(td) / "out"
@@ -511,7 +530,7 @@ class TestSmapL4Native4x4(unittest.TestCase):
                 preserve_existing=False,
             )
 
-            write_day(src_dir, "20230715", surf_val=0.31, root_val=0.42, gt090=True)
+            _write_native_day(src_dir, region, "20230715", surf_val=0.31, root_val=0.42, root_peak=0.92)
 
             # Strict mode rejects 1-day directory (1 != 2923)
             with self.assertRaises(ValueError):
@@ -530,18 +549,74 @@ class TestSmapL4Native4x4(unittest.TestCase):
             self.assertEqual(int(z["smapl4_root_gt090_flag"][idx, 2, 2]), 0)
 
             # Adding an all-NaN day (2023-07-16 filled with -9999) MUST be rejected by default
-            write_day(src_dir, "20230716", surf_val=-9999.0, root_val=-9999.0)
+            _write_native_day(src_dir, region, "20230716", surf_val=-9999.0, root_val=-9999.0)
             with self.assertRaises(ValueError):
                 ingest_smapl4_native_dir(region, src_dir, out_dir=out_dir, strict_completeness=False)
+
+    def test_surface_only_3h_peak_count_is_persisted(self) -> None:
+        region = "r3_cn"
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            _write_native_day(src, region, "20230715")
+            with h5py.File(next(src.glob("*T013000*.nc4")), "r+") as f:
+                f["Geophysical_Data/sm_surface"][0, 0] = 0.93
+            report = ingest_smapl4_native_dir(region, src, out_dir=src / "out", strict_completeness=False)
+            z = zarr.open_group(report["zarr_path"], mode="r")
+            key = "n_36km_blocks_any_3h_gt090"
+            for name, expected in (("smapl4_sm_surf", 1), ("smapl4_sm_root", 0)):
+                self.assertEqual(report["vars"][name][key], expected)
+                self.assertEqual(z[name].attrs[key], expected)
+                self.assertEqual(z[name].attrs["n_36km_px_gt090"], 0)
+
+    def test_unlabelled_smapl4_requires_explicit_switch(self) -> None:
+        region = "r3_cn"
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "out"
+            src.mkdir()
+            _write_native_day(src, region, "20230715")
+            _write_gee_smapl4_day(src, region)
+            # Older GEE exports have SMAP arrays but no group-level source.
+            path = out / "target_daily.zarr"
+            legacy = zarr.open_group(str(path), mode="w")
+            for name in ("smapl4_sm_surf", "smapl4_sm_root"):
+                legacy.create_dataset(name, data=np.array([0.25], dtype=np.float32))
+            with self.assertRaisesRegex(ValueError, "--force-smapl4-source-switch"):
+                ingest_smapl4_native_dir(region, src, out_dir=out, strict_completeness=False)
+            with self.assertRaisesRegex(ValueError, "--force-smapl4-source-switch"):
+                run_ingest(region, src_dir=src, out_dir=out, skip_missing=True, smapl4_source="gee")
+            self.assertEqual(zarr.open_group(str(path), mode="r")["smapl4_sm_root"][0], 0.25)
+            ingest_smapl4_native_dir(
+                region, src, out_dir=out, strict_completeness=False, force_smapl4_source_switch=True
+            )
+            self.assertEqual(zarr.open_group(str(path), mode="r").attrs["smapl4_source"], "native_nsidc_4x4")
+
+    def test_native_rechecks_source_if_gee_commits_during_aggregation(self) -> None:
+        region = "r3_cn"
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "out"
+            src.mkdir()
+            _write_native_day(src, region, "20230715")
+            _write_gee_smapl4_day(src, region)
+
+            # Schedule a real GEE commit at the first granule read, without relying on timing.
+            def read_with_gee_commit(path, *args, **kwargs):
+                if "T013000" in path.name:
+                    run_ingest(
+                        region, src_dir=src, out_dir=out, skip_missing=True,
+                        smapl4_source="gee", strict_completeness=False,
+                    )
+                return read_smapl4_granule_slice(path, *args, **kwargs)
+
+            with patch("src.data.smap_l4_native.read_smapl4_granule_slice", read_with_gee_commit):
+                with self.assertRaisesRegex(ValueError, "--force-smapl4-source-switch"):
+                    ingest_smapl4_native_dir(region, src, out_dir=out, strict_completeness=False)
+            z = zarr.open_group(str(out / "target_daily.zarr"), mode="r")
+            self.assertEqual(z.attrs["smapl4_source"], "gee_area_weighted")
+            self.assertNotIn("smapl4_root_gt090_flag", z)
 
     def test_smapl4_source_isolation_prevents_silent_gee_overwrite(self) -> None:
         region = "r3_cn"
         h_c, w_c = REGIONS[region].canvas_shape
-        sl = region_9km_slice(region)
-        x_glob = GRID_X0_M + (np.arange(SMAPL4_9KM_NCOLS, dtype=np.float64) + 0.5) * SMAPL4_9KM_CELL_M
-        y_glob = GRID_Y0_M - (np.arange(SMAPL4_9KM_NROWS, dtype=np.float64) + 0.5) * SMAPL4_9KM_CELL_M
-        x_reg = x_glob[sl.cols[0] : sl.cols[1]].astype(np.float32)
-        y_reg = y_glob[sl.rows[0] : sl.rows[1]].astype(np.float32)
         all_dates = date_range(DATE_START, DATE_END)
         idx = next(i for i, d in enumerate(all_dates) if d.isoformat() == "2023-07-15")
 
@@ -552,27 +627,11 @@ class TestSmapL4Native4x4(unittest.TestCase):
             out_dir.mkdir()
 
             # 1. Ingest native 4x4 SMAP L4 (root=0.925 at (0,0), flag=1)
-            for ts in SMAPL4_EXPECTED_UTC_TIMESTAMPS:
-                fp = native_dir / f"SMAP_L4_SM_gph_20230715T{ts}_Vv8010_001.{region}.nc4"
-                s = np.full(sl.shape, 0.30, dtype=np.float32)
-                r = np.full(sl.shape, 0.40, dtype=np.float32)
-                r[0:4, 0:4] = 0.925
-                with h5py.File(fp, "w") as f:
-                    f.create_dataset("x", data=x_reg)
-                    f.create_dataset("y", data=y_reg)
-                    grp = f.create_group("Geophysical_Data")
-                    grp.create_dataset("sm_surface", data=s).attrs["_FillValue"] = np.float32(-9999.0)
-                    grp.create_dataset("sm_rootzone", data=r).attrs["_FillValue"] = np.float32(-9999.0)
-
+            _write_native_day(native_dir, region, "20230715", root_peak=0.925)
             ingest_smapl4_native_dir(region, native_dir, out_dir=out_dir, strict_completeness=False)
 
             # 2. Drop a GEE smapl4 GeoTIFF (root=0.25) into gee_dir and run default run_ingest (smapl4_source='none')
-            gee_sm = np.full((h_c, w_c), 0.25, dtype=np.float32)
-            _write_test_tif(
-                gee_dir / f"smapl4_{region}_y5.tif",
-                region,
-                [("20230715__smapl4_sm_surf", gee_sm), ("20230715__smapl4_sm_root", gee_sm)],
-            )
+            _write_gee_smapl4_day(gee_dir, region)
             run_ingest(region, src_dir=gee_dir, out_dir=out_dir, skip_missing=True, strict_completeness=False)
 
             z = zarr.open_group(str(out_dir / "target_daily.zarr"), mode="r")
@@ -580,8 +639,14 @@ class TestSmapL4Native4x4(unittest.TestCase):
             self.assertAlmostEqual(float(z["smapl4_sm_root"][idx, 0, 0]), 0.925, places=4)
             self.assertIn("smapl4_root_gt090_flag", z)
 
-            # 3. Requesting smapl4_source='gee' without force flag MUST fail (refuse silent cross-source overwrite)
-            with self.assertRaises(ValueError):
+            # 3. Reject source conflicts before any other product can be committed.
+            gee_sm = np.full((h_c, w_c), 0.25, dtype=np.float32)
+            _write_test_tif(
+                gee_dir / f"era5_target_{region}_y5.tif",
+                region,
+                [(f"20230715__era5_sm_{layer}", gee_sm) for layer in ("surf", "shal", "root")],
+            )
+            with self.assertRaisesRegex(ValueError, "--force-smapl4-source-switch"):
                 run_ingest(
                     region,
                     src_dir=gee_dir,
@@ -590,6 +655,8 @@ class TestSmapL4Native4x4(unittest.TestCase):
                     smapl4_source="gee",
                     strict_completeness=False,
                 )
+
+            self.assertNotIn("era5_sm_root", zarr.open_group(str(out_dir / "target_daily.zarr"), mode="r"))
 
             # 4. Explicit force_smapl4_source_switch=True switches source cleanly and removes stale native flag
             run_ingest(
@@ -603,6 +670,7 @@ class TestSmapL4Native4x4(unittest.TestCase):
             )
             z2 = zarr.open_group(str(out_dir / "target_daily.zarr"), mode="r")
             self.assertEqual(z2.attrs["smapl4_source"], "gee_area_weighted")
+            self.assertAlmostEqual(float(z2["era5_sm_root"][idx, 0, 0]), 0.25, places=4)
             self.assertEqual(z2["smapl4_sm_root"].attrs["source"], "gee_smapl4_area_weighted")
             self.assertAlmostEqual(float(z2["smapl4_sm_root"][idx, 0, 0]), 0.25, places=4)
             self.assertNotIn("smapl4_root_gt090_flag", z2)

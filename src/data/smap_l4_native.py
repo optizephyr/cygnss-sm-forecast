@@ -44,7 +44,11 @@ from configs.constants import (
     SM_MIN_VALID,
 )
 from configs.paths import RAW_SOURCE_DIRS, processed_region_dir
-from src.data.ingest_gee import _atomic_update_zarr, _check_smapl4_source_conflict
+from src.data.ingest_gee import (
+    _atomic_update_zarr,
+    _check_smapl4_source_conflict,
+    _target_daily_lock,
+)
 from src.utils.io_zarr import check_physical_bounds
 from src.utils.time_utils import date_range
 
@@ -432,11 +436,11 @@ def ingest_smapl4_native_dir(
     src_dir = Path(src_dir)
     out_dir = Path(out_dir or processed_region_dir(region))
     out_dir.mkdir(parents=True, exist_ok=True)
-    _check_smapl4_source_conflict(
-        out_dir / "target_daily.zarr",
-        "native_nsidc_4x4",
-        force_switch=force_smapl4_source_switch,
-    )
+    zarr_path = out_dir / "target_daily.zarr"
+    lock = _target_daily_lock(zarr_path)
+    source = "native_nsidc_4x4"
+    with lock:
+        _check_smapl4_source_conflict(zarr_path, source, force_switch=force_smapl4_source_switch)
 
     files = sorted(list(src_dir.rglob("*.h5")) + list(src_dir.rglob("*.nc4")))
     if not files:
@@ -458,6 +462,7 @@ def ingest_smapl4_native_dir(
     surf_out = np.full((n_days, h_c, w_c), np.nan, dtype=np.float32)
     root_out = np.full((n_days, h_c, w_c), np.nan, dtype=np.float32)
     root_gt090_flag = np.zeros((n_days, h_c, w_c), dtype=np.uint8)
+    surf_gt090_count = 0
     processed_dates: list[str] = []
 
     for ymd, day_items in grouped.items():
@@ -472,7 +477,7 @@ def ingest_smapl4_native_dir(
             surf_steps.append(s_arr)
             root_steps.append(r_arr)
 
-        s36, r36, _, r_gt090 = aggregate_smapl4_day_4x4_with_flags(
+        s36, r36, s_gt090, r_gt090 = aggregate_smapl4_day_4x4_with_flags(
             np.stack(surf_steps, axis=0),
             np.stack(root_steps, axis=0),
             timestamps_hhmmss=timestamps,
@@ -480,6 +485,7 @@ def ingest_smapl4_native_dir(
         idx = date_to_idx[ymd]
         surf_out[idx] = s36
         root_out[idx] = r36
+        surf_gt090_count += int(s_gt090.sum())
         root_gt090_flag[idx] = r_gt090
         processed_dates.append(ymd)
 
@@ -499,7 +505,11 @@ def ingest_smapl4_native_dir(
         else sorted(date_to_idx[ymd] for ymd in processed_dates)
     )
     diags: dict[str, dict[str, Any]] = {}
-    for var, arr in (("smapl4_sm_surf", surf_out), ("smapl4_sm_root", root_out)):
+    root_gt090_count = int(root_gt090_flag.sum())
+    for var, arr, count in (
+        ("smapl4_sm_surf", surf_out, surf_gt090_count),
+        ("smapl4_sm_root", root_out, root_gt090_count),
+    ):
         day_has_finite = np.isfinite(arr).any(axis=(1, 2))
         all_nan_dates = [all_dates[i].isoformat() for i in read_indices if not day_has_finite[i]]
         unexpected = [d for d in all_nan_dates if d not in allow_set]
@@ -515,11 +525,10 @@ def ingest_smapl4_native_dir(
             "n_unique_dates_read": len(processed_dates),
             "n_all_nan_days_read": len(all_nan_dates),
             "n_36km_px_gt090": gt090_px,
-            "n_36km_blocks_any_3h_gt090": int(root_gt090_flag.sum()) if var == "smapl4_sm_root" else 0,
+            "n_36km_blocks_any_3h_gt090": count,
             "finite_fraction": round(float(np.isfinite(arr).mean()), 6),
         }
 
-    zarr_path = out_dir / "target_daily.zarr"
     payload: dict[str, tuple[Any, str | None, dict[str, Any] | None]] = {
         "date": ([d.isoformat() for d in all_dates], "U10", None),
         "smapl4_sm_surf": (surf_out, "float32", diags["smapl4_sm_surf"]),
@@ -535,19 +544,22 @@ def ingest_smapl4_native_dir(
             },
         ),
     }
-    _atomic_update_zarr(
-        zarr_path,
-        payload,
-        preserve_existing=True,
-        group_attrs={
-            "region": region,
-            "smapl4_source": "native_nsidc_4x4",
-            "preprocess_schema_version": PREPROCESS_SCHEMA_VERSION,
-        },
-    )
+    # Aggregation runs outside the lock. Another writer may have committed since preflight.
+    with lock:
+        _check_smapl4_source_conflict(zarr_path, source, force_switch=force_smapl4_source_switch)
+        _atomic_update_zarr(
+            zarr_path,
+            payload,
+            preserve_existing=True,
+            group_attrs={
+                "region": region,
+                "smapl4_source": source,
+                "preprocess_schema_version": PREPROCESS_SCHEMA_VERSION,
+            },
+        )
     print(
         f"[smap_l4_native] Wrote smapl4_sm_surf/root ({len(processed_dates)} days) to {zarr_path} "
-        f"| blocks w/ >0.90 subpixel: {int(root_gt090_flag.sum())}"
+        f"| blocks with 3h peaks >0.90: surface={surf_gt090_count}, root={root_gt090_count}"
     )
     return {"zarr_path": str(zarr_path), "n_days_processed": len(processed_dates), "vars": diags}
 
@@ -573,7 +585,7 @@ def main() -> None:
     p_in.add_argument(
         "--force-smapl4-source-switch",
         action="store_true",
-        help="Explicitly allow replacing an existing GEE SMAP L4 dataset with native 4x4.",
+        help="Allow replacing SMAP L4 data from a different or unknown source with native 4x4.",
     )
 
     args = parser.parse_args()

@@ -4,7 +4,7 @@ Expects GEE exports in `data/raw/gee_exports/cygnss_36km_{region}/` (or CYGNSS_G
   - static_{region}.tif                  -> static.zarr + grid_meta.zarr (11 formal static bands)
   - era5_target_{region}_y*.tif          -> target_daily.zarr (era5_sm_surf/shal/root)
   - era5_met_{region}_y*.tif             -> met_era5_daily.zarr (5 formal bands: met_tp/t2m/d2m/ssrd/ssr)
-  - smapl4_{region}_y*.tif               -> target_daily.zarr (smapl4_sm_surf/root, optional unless --require-smapl4)
+  - smapl4_{region}_y*.tif               -> target_daily.zarr (only with --smapl4-source gee or --require-smapl4)
 
 Formal mode guarantees (default):
   - Exact shape, GeoTransform, EPSG:6933 CRS, and explicit `noData == -9999` verification.
@@ -27,6 +27,8 @@ import shutil
 import uuid
 from pathlib import Path
 from typing import Any
+
+from filelock import FileLock
 
 from configs.constants import (
     CRS_GRID,
@@ -157,6 +159,11 @@ def _atomic_update_zarr(
         raise
 
 
+def _target_daily_lock(zarr_path: Path) -> FileLock:
+    # The lock must survive directory replacement, including the backup/rename gap.
+    return FileLock(zarr_path.with_name(f".{zarr_path.name}.lock"))
+
+
 def _check_smapl4_source_conflict(
     zarr_path: Path,
     target_source: str,
@@ -168,9 +175,12 @@ def _check_smapl4_source_conflict(
         return
     grp = open_zarr_group(zarr_path, mode="r")
     existing = grp.attrs.get("smapl4_source")
-    if existing and existing != target_source and not force_switch:
+    has_smapl4 = any(
+        name in grp for name in ("smapl4_sm_surf", "smapl4_sm_root", "smapl4_root_gt090_flag")
+    )
+    if (existing or has_smapl4) and existing != target_source and not force_switch:
         raise ValueError(
-            f"{zarr_path}: existing SMAP L4 source is {existing!r}, refusing to overwrite with "
+            f"{zarr_path}: existing SMAP L4 source is {existing or 'unknown'!r}, refusing to overwrite with "
             f"{target_source!r} (pass --force-smapl4-source-switch to replace explicitly)."
         )
 
@@ -454,11 +464,52 @@ def run_ingest(
     """Ingest GEE GeoTIFF products for a region with strict schema/completeness gates and source isolation."""
     if smapl4_source not in ("none", "gee"):
         raise ValueError(f"Unsupported smapl4_source={smapl4_source!r}; expected 'none' or 'gee'")
-    effective_smapl4_source = "gee" if require_smapl4 else smapl4_source
+    ingest_smapl4 = require_smapl4 or smapl4_source == "gee"
 
     src = src_dir or gee_region_dir(region)
     out = out_dir or processed_region_dir(region)
+    smapl4_tifs = sorted(src.glob(f"smapl4_{region}_*.tif"))
+    if ingest_smapl4 and not smapl4_tifs:
+        raise FileNotFoundError(f"No matching SMAP L4 GeoTIFFs found in {src} for {region}")
     out.mkdir(parents=True, exist_ok=True)
+    target_zarr = out / "target_daily.zarr"
+    # ERA5 also replaces target_daily.zarr. Keep the entire batch under the same
+    # lock so no competing writer can change its source after the preflight.
+    with _target_daily_lock(target_zarr):
+        if ingest_smapl4:
+            _check_smapl4_source_conflict(
+                target_zarr, "gee_area_weighted", force_switch=force_smapl4_source_switch
+            )
+        return _ingest_gee_products(
+            region,
+            src,
+            out,
+            skip_missing=skip_missing,
+            ingest_smapl4=ingest_smapl4,
+            smapl4_tifs=smapl4_tifs,
+            strict_completeness=strict_completeness,
+            allow_legacy_schema=allow_legacy_schema,
+            allow_legacy_era5_target=allow_legacy_era5_target,
+            max_all_nan_days=max_all_nan_days,
+            allowed_missing_dates=allowed_missing_dates,
+        )
+
+
+def _ingest_gee_products(
+    region: str,
+    src: Path,
+    out: Path,
+    *,
+    skip_missing: bool,
+    ingest_smapl4: bool,
+    smapl4_tifs: list[Path],
+    strict_completeness: bool,
+    allow_legacy_schema: bool,
+    allow_legacy_era5_target: bool,
+    max_all_nan_days: int,
+    allowed_missing_dates: set[str] | None,
+) -> dict[str, Any]:
+    target_zarr = out / "target_daily.zarr"
     report: dict[str, Any] = {"region": region}
 
     if (src / f"static_{region}.tif").is_file() or not skip_missing:
@@ -471,7 +522,7 @@ def run_ingest(
             region=region,
             tif_paths=era5_target_tifs,
             var_names=("era5_sm_surf", "era5_sm_shal", "era5_sm_root"),
-            zarr_path=out / "target_daily.zarr",
+            zarr_path=target_zarr,
             bound_kinds={"era5_sm_surf": "sm_era5", "era5_sm_shal": "sm_era5", "era5_sm_root": "sm_era5"},
             strict_completeness=strict_completeness,
             max_all_nan_days=max_all_nan_days,
@@ -508,14 +559,7 @@ def run_ingest(
             schema_version="legacy_v1" if allow_legacy_schema else PREPROCESS_SCHEMA_VERSION,
         )
 
-    smapl4_tifs = sorted(src.glob(f"smapl4_{region}_*.tif"))
-    if effective_smapl4_source == "gee":
-        target_zarr = out / "target_daily.zarr"
-        _check_smapl4_source_conflict(
-            target_zarr,
-            "gee_area_weighted",
-            force_switch=force_smapl4_source_switch,
-        )
+    if ingest_smapl4:
         report["smapl4"] = _ingest_daily_stack(
             region=region,
             tif_paths=smapl4_tifs,
@@ -538,7 +582,7 @@ def run_ingest(
         )
     else:
         print(
-            f"[run_ingest] SMAP L4 GeoTIFFs skipped (smapl4_source='none'; "
+            "[run_ingest] SMAP L4 GeoTIFFs skipped (smapl4_source='none'; "
             "use smap_l4_native for Option A native 4x4 or pass --smapl4-source gee for Option B)."
         )
 
@@ -564,7 +608,7 @@ def main() -> None:
     parser.add_argument(
         "--force-smapl4-source-switch",
         action="store_true",
-        help="Explicitly allow replacing an existing SMAP L4 dataset from a different source.",
+        help="Allow replacing SMAP L4 data from a different or unknown source with GEE data.",
     )
     parser.add_argument(
         "--allow-partial-years",

@@ -30,3 +30,9 @@
 4. **显式缺失值与强门禁入库**：
    * 全部 GeoTIFF 统一采用 `.unmask({value: -9999, sameFootprint: false}).toFloat()` + `formatOptions: {noData: -9999}`；
    * 正式模式下 `make ingest-gee REGION={region}` 强制校验 `EPSG:6933` 投影、显式 `noData = -9999`、11 静态波段、5 气象波段、8 文件 / 2,923 唯一日期 / 零重复 / 零未声明整日全 `NaN`，且默认跳过 GEE `smapl4_*.tif`（防误覆盖原生 4×4；启用 GEE 方案 B 须显式传 `--smapl4-source gee`，跨源替换须传 `--force-smapl4-source-switch`）；复用经实测无零值污染的旧版 `era5_target` 需显式传 `--allow-legacy-era5-target`。
+
+## SMAP L4 入库与复用
+
+* **旧库保护**。若 `target_daily.zarr` 已有 SMAP L4 数据或根区标志，但缺少 `smapl4_source`，两个入口都会拒绝覆盖。确认可以替换后，再向对应入库命令传入 `--force-smapl4-source-switch`。仅含 ERA5 的旧库可直接追加 SMAP L4。
+* **并发写入**。同一输出目录的两个入库入口共用 `.target_daily.zarr.lock`。GEE 在写入任何产品前检查来源，并持锁至整批结束。原生数据在锁外聚合，提交前重新加锁并复核来源。来源冲突会提前终止入库。其他错误仍按单个 Zarr 处理，已经写入的其他产品不会自动回滚。
+* **超限统计**。原生入库分别在表层和根区记录 `n_36km_blocks_any_3h_gt090`。同一天同一层的一个有效 36 km 网格内，只要有参与聚合的 9 km 像元在任一时次超过 0.90，就计一次。缺时次的像元和覆盖率不足的网格不计入。根区另存逐日标志 `smapl4_root_gt090_flag`。旧库的表层计数需重新入库才会更新。
