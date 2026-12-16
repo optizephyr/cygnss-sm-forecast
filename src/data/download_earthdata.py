@@ -21,6 +21,7 @@ EARTHDATA_CATALOG: dict[str, dict[str, str | list[str]]] = {
     "cygnss_v32": {
         "doi": "10.5067/CYGNU-L3S32",
         "short_names": ["CYGNSS_L3_SOIL_MOISTURE_V3.2"],
+        "granule_name": "*grid-soil-moisture-36km*",
     },
     "smap_l3_v9": {
         "short_names": ["SPL3SMP"],
@@ -52,10 +53,14 @@ def download_source(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     granules = []
+    search_kwargs = {}
+    if "granule_name" in spec:
+        search_kwargs["granule_name"] = str(spec["granule_name"])
     if "doi" in spec:
         granules = earthaccess.search_data(
             doi=str(spec["doi"]),
             temporal=(start_date, end_date),
+            **search_kwargs,
         )
     else:
         for short_name in spec["short_names"]:
@@ -63,6 +68,7 @@ def download_source(
                 short_name=short_name,
                 version=str(spec.get("version", "")),
                 temporal=(start_date, end_date),
+                **search_kwargs,
             )
             granules.extend(found)
 

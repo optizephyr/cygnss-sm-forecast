@@ -367,52 +367,89 @@ def download_smapl4_subset_earthdata(
     if not auth.authenticated:
         raise RuntimeError("Earthdata authentication failed; check EARTHDATA_TOKEN or EARTHDATA_USERNAME/PASSWORD.")
 
-    granules = earthaccess.search_data(
-        short_name="SPL4SMGP",
-        version="008",
-        temporal=(f"{start_date}T01:00:00Z", f"{end_date}T23:00:00Z"),
-    )
-    print(f"[smap_l4_native] Found {len(granules)} SPL4SMGP v008 granules for {start_date}..{end_date}")
-    if not granules:
-        return []
+    from datetime import date, timedelta
 
-    if mode == "raw_h5":
-        if dry_run:
-            return []
-        downloaded = earthaccess.download(granules, local_path=str(target_dir))
-        return [Path(p) for p in downloaded]
-
-    # OPeNDAP DAP4 regional 2-variable subsetting (~0.5 MiB/granule vs ~143 MiB raw HDF5)
-    session = earthaccess.get_requests_https_session()
+    d_start = date.fromisoformat(start_date)
+    d_end = date.fromisoformat(end_date)
+    session = earthaccess.get_requests_https_session() if mode == "opendap_dap4" else None
     saved: list[Path] = []
-    for g in granules:
-        opendap_links = [
-            lk["URL"]
-            for lk in g.get("umm", {}).get("RelatedUrls", [])
-            if "opendap.earthdata.nasa.gov" in lk.get("URL", "")
-        ]
-        if not opendap_links:
-            raise ValueError(f"Missing OPeNDAP URL on granule: {g.get('meta', {}).get('native-id')}")
-        sub_url = build_opendap_subset_url(opendap_links[0], region)
-        title = Path(urllib.parse.urlparse(opendap_links[0]).path).name
-        dest = target_dir / f"{title}.{region}.nc4"
-        if dry_run:
-            if len(saved) < 3:
-                print(f"[dry-run OPeNDAP] {dest.name} <- {sub_url}")
-            saved.append(dest)
+    chunk_days = 90
+    cur = d_start
+    while cur <= d_end:
+        chunk_end = min(cur + timedelta(days=chunk_days - 1), d_end)
+        granules = earthaccess.search_data(
+            short_name="SPL4SMGP",
+            version="008",
+            temporal=(f"{cur.isoformat()}T01:00:00Z", f"{chunk_end.isoformat()}T23:00:00Z"),
+        )
+        print(
+            f"[smap_l4_native] Found {len(granules)} SPL4SMGP v008 granules for "
+            f"{cur.isoformat()}..{chunk_end.isoformat()}"
+        )
+        cur = chunk_end + timedelta(days=1)
+        if not granules:
             continue
-        if dest.is_file() and dest.stat().st_size > 0:
-            saved.append(dest)
+
+        if mode == "raw_h5":
+            if dry_run:
+                continue
+            downloaded = earthaccess.download(granules, local_path=str(target_dir))
+            saved.extend(Path(p) for p in downloaded)
             continue
-        tmp = dest.with_suffix(".nc4.part")
-        with session.get(sub_url, stream=True, timeout=120) as resp:
-            resp.raise_for_status()
-            with open(tmp, "wb") as fp:
-                for chunk in resp.iter_content(chunk_size=1 << 16):
-                    if chunk:
-                        fp.write(chunk)
-        os.replace(tmp, dest)
-        saved.append(dest)
+
+        # OPeNDAP DAP4 regional 2-variable subsetting (~0.5 MiB/granule vs ~143 MiB raw HDF5)
+        assert session is not None
+        import time
+
+        import requests
+
+        for g in granules:
+            opendap_links = [
+                lk["URL"]
+                for lk in g.get("umm", {}).get("RelatedUrls", [])
+                if "opendap.earthdata.nasa.gov" in lk.get("URL", "")
+            ]
+            if not opendap_links:
+                raise ValueError(f"Missing OPeNDAP URL on granule: {g.get('meta', {}).get('native-id')}")
+            sub_url = build_opendap_subset_url(opendap_links[0], region)
+            title = Path(urllib.parse.urlparse(opendap_links[0]).path).name
+            dest = target_dir / f"{title}.{region}.nc4"
+            if dry_run:
+                if len(saved) < 3:
+                    print(f"[dry-run OPeNDAP] {dest.name} <- {sub_url}")
+                saved.append(dest)
+                continue
+            if dest.is_file() and dest.stat().st_size > 0:
+                saved.append(dest)
+                continue
+            tmp = dest.with_suffix(".nc4.part")
+            max_retries = 6
+            for attempt in range(1, max_retries + 1):
+                try:
+                    with session.get(sub_url, stream=True, timeout=120) as resp:
+                        if resp.status_code in (401, 403) and attempt < max_retries:
+                            earthaccess.login(strategy="environment")
+                            session = earthaccess.get_requests_https_session()
+                            raise requests.HTTPError(f"HTTP {resp.status_code}, refreshed session", response=resp)
+                        resp.raise_for_status()
+                        with open(tmp, "wb") as fp:
+                            for chunk in resp.iter_content(chunk_size=1 << 16):
+                                if chunk:
+                                    fp.write(chunk)
+                    os.replace(tmp, dest)
+                    break
+                except (requests.RequestException, OSError) as exc:
+                    if tmp.exists():
+                        tmp.unlink(missing_ok=True)
+                    if attempt == max_retries:
+                        raise
+                    wait_s = min(60, 2**attempt)
+                    print(
+                        f"[smap_l4_native] Retry {attempt}/{max_retries - 1} for {dest.name} "
+                        f"after {type(exc).__name__}: sleeping {wait_s}s"
+                    )
+                    time.sleep(wait_s)
+            saved.append(dest)
     return saved
 
 
