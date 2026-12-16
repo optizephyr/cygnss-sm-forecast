@@ -52,13 +52,24 @@ def _verify_raster_crs(src: Any) -> None:
     if src.crs is None:
         raise ValueError(f"{src.name}: missing CRS metadata (expected {CRS_GRID})")
 
-    from pyproj import CRS
+    try:
+        from pyproj import CRS
 
-    obs_crs = CRS.from_wkt(src.crs.to_wkt())
-    exp_crs = CRS.from_epsg(6933)
-    if not obs_crs.equals(exp_crs):
+        obs_crs = CRS.from_wkt(src.crs.to_wkt())
+        exp_crs = CRS.from_epsg(6933)
+        is_equal = obs_crs.equals(exp_crs)
+        obs_label = obs_crs.to_string()
+    except ImportError:
+        from rasterio.crs import CRS as RasterioCRS
+
+        obs_crs = RasterioCRS.from_wkt(src.crs.to_wkt())
+        exp_crs = RasterioCRS.from_epsg(6933)
+        is_equal = obs_crs == exp_crs
+        obs_label = obs_crs.to_string()
+
+    if not is_equal:
         raise ValueError(
-            f"{src.name}: CRS mismatch: observed {obs_crs.to_string()!r}, expected {CRS_GRID!r}"
+            f"{src.name}: CRS mismatch: observed {obs_label!r}, expected {CRS_GRID!r}"
         )
 
 

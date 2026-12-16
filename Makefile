@@ -1,4 +1,4 @@
-.PHONY: setup setup-all init-dirs check-env test lint ingest-gee
+.PHONY: setup setup-all init-dirs check-env test lint ingest-gee ingest-nwp-gee
 
 PYTHON ?= uv run python
 REGION ?= r1_us
@@ -23,3 +23,6 @@ lint:
 
 ingest-gee:
 	$(PYTHON) -m src.data.ingest_gee --region $(REGION)
+
+ingest-nwp-gee:
+	$(PYTHON) -m src.data.ingest_nwp_gee --region $(REGION)

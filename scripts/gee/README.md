@@ -10,8 +10,10 @@
 | `cygnss_01_static.js` | MERIT DEM（`elev_mean`, `elev_std`）+ SoilGrids 2.0 0–30 cm（`sand`, `clay`, `bdod`）+ `ERA5_LAND/STATIC`（`land_frac`, `lake_cover`, `glacier_mask`）+ 训练集加权 `lai_clim`、`era5_valid_frac`、`st4_train_max` | 2（Step 1 Asset）+ 1（Step 2 Drive） | **正式修订版**（需按两阶段重导） |
 | `cygnss_02_era5_land.js` | ERA5-Land 8 周年逐日目标三层（`era5_sm_surf/shal/root`，质控 `[0, 0.80]` 保留有机土）+ 阶段二 5 通道气象（`met_tp/t2m/d2m/ssrd/ssr`，统一面积加权平均） | 16（8 target + 8 met） | **正式修订版**（补 `noData=-9999` 与 `met_ssr`） |
 | `cygnss_03_smap_l4.js` | SMAP L4 v8（`NASA/SMAP/SPL4SMGP/008`）逐日表层与根区（`smapl4_sm_surf/root`，**方案 B：GEE 面积加权保守聚合**） | 8 | **方案 B 修订版**（严格 8 时次 + 逐 3h `[0, 1.0]` + 双层独立 $\ge 50\%$ 覆率） |
+| `cygnss_04_nwp_gfs_probe.js` | 阶段三 NOAA GFS 0.25°（`NOAA/GFS0P25`）第 0 批只读探针（8 年 12Z `f018..f252` 完整率审计、Magnus 露点与物理量纲 vs ERA5-Land 交叉核验、三区画布零缺失核验） | 0（Console 只读） | **第 0 批探针**（导出前必跑） |
+| `cygnss_04_nwp_gfs.js` | 阶段三 NOAA GFS 0.25°（`NOAA/GFS0P25`）`12:00 UTC` Lead 1–10 逐日预报（`nwp_tp`, `nwp_t2m`, `nwp_d2m`, `nwp_ssrd`，锁定 `rad_mode="ssrd"`） | 40（8 年 × 5 双 Lead） | **方案 A 正式版**（严格 4 步/Lead + Magnus 露点 + 显式 `noData=-9999`） |
 
-> 注 1（阶段三天气预报）：阶段三短期天气预报（ECMWF TIGGE ECDS / NOAA GFS）**不通过 GEE 下载**，统一由本地 [src/data/download_nwp.py](../../src/data/download_nwp.py) 获取（ECDS TIGGE 通过 `cdsapi` 拉取；NOAA GFS 提供 AWS URL 构造与干跑模式，批量拉取建议配合 `aws s3 cp` 或 `.idx` 裁剪）。
+> 注 1（阶段三天气预报）：阶段三短期天气预报现优先采用 **GEE `NOAA/GFS0P25` 方案 A**（`cygnss_04_nwp_gfs_probe.js` 核验后用 `cygnss_04_nwp_gfs.js` 导出，再用 `make ingest-nwp-gee REGION={region}` 或 `python -m src.data.ingest_nwp_gee --region {region}` 入库至 `nwp_daily.zarr`，全阶段锁定 `rad_mode="ssrd"` 对齐 `met_ssrd`）；本地 [src/data/download_nwp.py](../../src/data/download_nwp.py)（ECDS TIGGE / AWS GFS URL 构造）仍完整保留作契约测试与离线备选。
 >
 > 注 2（SMAP L4 方案 A vs 方案 B）：GEE 托管的 `NASA/SMAP/SPL4SMGP/008` 经实测为 `~10.59 km EPSG:4326`，无法执行原生 9 km EASE-Grid 2.0 精确 4×4 聚合。若论文强调原生严格 4×4 嵌套，请优先采用 **方案 A**（经 NASA OPeNDAP / Harmony 按区域与变量裁剪 `SPL4SMGP` v008——实测单景原包 `142.7 MiB / 149.6 MB`，23,384 景整球约 `3.18–3.21 TiB` 即 `3.50–3.52 TB`——再用 [src/data/smap_l4_native.py](../../src/data/smap_l4_native.py) 聚合入库）；若采用 GEE，则须使用修订后的 `cygnss_03_smap_l4.js`（方案 B）并在方法章节如实标注面积加权聚合口径。
 
