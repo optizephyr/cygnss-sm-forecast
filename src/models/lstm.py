@@ -56,8 +56,10 @@ class EncDecLSTM(nn.Module):
         hidden_size: int = 128,
         num_layers: int = 2,
         dropout: float = 0.2,
+        lead0: bool = False,
     ) -> None:
         super().__init__()
+        self.lead0 = lead0
         self.encoder = nn.LSTM(
             input_size=c_hist + c_static,
             hidden_size=hidden_size,
@@ -83,6 +85,8 @@ class EncDecLSTM(nn.Module):
         x_fut: torch.Tensor,
         x_static: torch.Tensor,
     ) -> torch.Tensor:
+        if self.lead0:
+            x_fut = torch.zeros_like(x_fut[:, :1])
         s_enc = x_static.unsqueeze(1).expand(-1, x_hist.shape[1], -1)
         _, state = self.encoder(torch.cat([x_hist, s_enc], dim=-1))
 

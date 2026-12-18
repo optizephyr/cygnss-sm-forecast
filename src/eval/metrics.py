@@ -81,7 +81,11 @@ def paired_mae_diff(pred_a, pred_b, obs, eligible_mask=None) -> dict[str, Any]:
     if not (a.shape == b.shape == y.shape):
         raise ValueError(f"Shape mismatch: {a.shape}, {b.shape}, {y.shape}")
 
-    e_mask = np.isfinite(y) if eligible_mask is None else (np.asarray(eligible_mask, dtype=bool) & np.isfinite(y))
+    e_mask = (
+        np.isfinite(y)
+        if eligible_mask is None
+        else (np.asarray(eligible_mask, dtype=bool) & np.isfinite(y))
+    )
     n_eligible = int(np.sum(e_mask))
     if n_eligible == 0:
         return {
@@ -145,7 +149,11 @@ def four_group_paired_mae_summary(
     if not (a.shape == b.shape == c.shape == d.shape == y.shape):
         raise ValueError("All 4 prediction arrays and obs must share identical shapes")
 
-    e_mask = np.isfinite(y) if eligible_mask is None else (np.asarray(eligible_mask, dtype=bool) & np.isfinite(y))
+    e_mask = (
+        np.isfinite(y)
+        if eligible_mask is None
+        else (np.asarray(eligible_mask, dtype=bool) & np.isfinite(y))
+    )
     n_eligible = int(np.sum(e_mask))
     if n_eligible == 0:
         nan = float("nan")
@@ -211,10 +219,9 @@ def reconstruct_physical_sm(z_anom, clim_doy, std_pixel):
     """Reconstruct physical volumetric soil moisture: theta = z * std + clim[doy]."""
     import numpy as np
 
-    return (
-        np.asarray(z_anom, dtype=np.float64) * np.asarray(std_pixel, dtype=np.float64)
-        + np.asarray(clim_doy, dtype=np.float64)
-    )
+    return np.asarray(z_anom, dtype=np.float64) * np.asarray(
+        std_pixel, dtype=np.float64
+    ) + np.asarray(clim_doy, dtype=np.float64)
 
 
 def physical_tendency_from_states(z_fut, clim_fut, z_init, clim_init, std_pixel):
@@ -289,8 +296,16 @@ def _coerce_binary_with_valid_mask(pred_event, obs_event, valid_mask=None):
     if p_raw.shape != o_raw.shape:
         raise ValueError(f"Shape mismatch: {p_raw.shape} vs {o_raw.shape}")
 
-    p_valid = np.ones(p_raw.shape, dtype=bool) if p_raw.dtype == bool else np.isfinite(p_raw.astype(np.float64))
-    o_valid = np.ones(o_raw.shape, dtype=bool) if o_raw.dtype == bool else np.isfinite(o_raw.astype(np.float64))
+    p_valid = (
+        np.ones(p_raw.shape, dtype=bool)
+        if p_raw.dtype == bool
+        else np.isfinite(p_raw.astype(np.float64))
+    )
+    o_valid = (
+        np.ones(o_raw.shape, dtype=bool)
+        if o_raw.dtype == bool
+        else np.isfinite(o_raw.astype(np.float64))
+    )
     m = p_valid & o_valid
     if valid_mask is not None:
         m = m & np.asarray(valid_mask, dtype=bool)
@@ -305,13 +320,23 @@ def csi_binary(pred_event, obs_event, valid_mask=None) -> float:
     return binary_event_metrics(pred_event, obs_event, valid_mask=valid_mask)["csi"]
 
 
-def binary_event_metrics(pred_event, obs_event, valid_mask=None) -> dict[str, float]:
+def binary_event_metrics(
+    pred_event, obs_event, valid_mask=None, *, min_samples=0
+) -> dict[str, float]:
     """Return TPR, FPR, and CSI on jointly valid entries (excludes NaNs before boolean conversion)."""
     import numpy as np
 
     p, o, m = _coerce_binary_with_valid_mask(pred_event, obs_event, valid_mask=valid_mask)
-    if not m.any():
-        return {"tpr": float("nan"), "fpr": float("nan"), "csi": float("nan"), "n_valid": 0}
+    n_pos, n_neg = int(o.sum()), int((~o).sum())
+    counts = dict(n_valid=n_pos + n_neg, n_pos=n_pos, n_neg=n_neg, inestimable_reason=None)
+    if not m.any() or min(n_pos, n_neg) < min_samples:
+        return dict(
+            counts,
+            tpr=np.nan,
+            fpr=np.nan,
+            csi=np.nan,
+            inestimable_reason="insufficient_positive_or_negative_samples",
+        )
 
     tp = int(np.sum(p & o))
     fp = int(np.sum(p & ~o))
@@ -321,7 +346,7 @@ def binary_event_metrics(pred_event, obs_event, valid_mask=None) -> dict[str, fl
     tpr = float(tp / (tp + fn)) if (tp + fn) > 0 else float("nan")
     fpr = float(fp / (fp + tn)) if (fp + tn) > 0 else float("nan")
     csi = float(tp / (tp + fp + fn)) if (tp + fp + fn) > 0 else float("nan")
-    return {"tpr": tpr, "fpr": fpr, "csi": csi, "n_valid": int(m.sum())}
+    return dict(counts, tpr=tpr, fpr=fpr, csi=csi)
 
 
 def extract_consecutive_events(
@@ -340,7 +365,9 @@ def extract_consecutive_events(
 
     ev = np.asarray(event_bool_1d, dtype=bool)
     val = np.asarray(valid_mask_1d, dtype=bool)
-    opp = np.zeros_like(ev) if opposite_anom_1d is None else np.asarray(opposite_anom_1d, dtype=bool)
+    opp = (
+        np.zeros_like(ev) if opposite_anom_1d is None else np.asarray(opposite_anom_1d, dtype=bool)
+    )
     n = len(ev)
 
     runs: list[tuple[int, int]] = []
@@ -377,9 +404,7 @@ def lead_k_hit_rate(event_lead_days, n_eligible_events: int, k_days: int) -> flo
     if n_eligible_events <= 0:
         return float("nan")
     hits = sum(
-        1
-        for ld in event_lead_days
-        if ld is not None and ld == ld and float(ld) >= float(k_days)
+        1 for ld in event_lead_days if ld is not None and ld == ld and float(ld) >= float(k_days)
     )
     return float(hits / n_eligible_events)
 
@@ -437,10 +462,11 @@ def evaluate_event_warnings_with_opportunities(
     for r in sched_set:
         if r not in pred_runs_by_release:
             continue
-        p_ev, p_val = pred_runs_by_release[r]
+        p_ev, p_val, *opposite = pred_runs_by_release[r]
         local_runs = extract_consecutive_events(
             p_ev,
             p_val,
+            opposite_anom_1d=opposite[0] if opposite else None,
             min_consec_days=min_consec_days,
             max_merge_gap=max_merge_gap,
         )
@@ -453,8 +479,10 @@ def evaluate_event_warnings_with_opportunities(
     for po, pe, r in raw_alerts:
         merged_into = None
         for tr in tracks:
-            if abs(po - tr["onset_min"]) <= 1 or abs(po - tr["onset_max"]) <= 1 or (
-                po <= tr["end_max"] and pe >= tr["onset_min"]
+            if (
+                abs(po - tr["onset_min"]) <= 1
+                or abs(po - tr["onset_max"]) <= 1
+                or (po <= tr["end_max"] and pe >= tr["onset_min"])
             ):
                 merged_into = tr
                 break
@@ -464,12 +492,14 @@ def evaluate_event_warnings_with_opportunities(
             merged_into["end_max"] = max(merged_into["end_max"], pe)
             merged_into["members"].append((r, po, pe))
         else:
-            tracks.append({
-                "onset_min": po,
-                "onset_max": po,
-                "end_max": pe,
-                "members": [(r, po, pe)],
-            })
+            tracks.append(
+                {
+                    "onset_min": po,
+                    "onset_max": po,
+                    "end_max": pe,
+                    "members": [(r, po, pe)],
+                }
+            )
 
     # 3. Deterministic 1-to-1 matching: each track matches at most 1 eligible event (earliest release first)
     used_tracks: set[int] = set()
@@ -524,7 +554,9 @@ def signed_precip_bias_sum(tp_nwp_daily, tp_ref_daily, axis: int = -1):
     return np.sum(nwp - ref, axis=axis)
 
 
-def pixel_site_aggregate_tendency(site_series_init, site_series_fut, profile_tag_init=None, profile_tag_fut=None):
+def pixel_site_aggregate_tendency(
+    site_series_init, site_series_fut, profile_tag_init=None, profile_tag_fut=None
+):
     """Compute co-located pixel-average tendency using identical valid stations & comparable profiles."""
     import numpy as np
 
@@ -607,3 +639,32 @@ def summarize_tendency_metrics(
 ) -> dict[str, Any]:
     """Backwards-compatible alias for standardized anomaly tendency metrics."""
     return summarize_anomaly_tendency_metrics(pred_delta, obs_delta, sig_thresh=sig_thresh)
+
+
+def probability_metrics(pred_q, obs):
+    """Seven physical quantiles on the last axis. Preserve raw quantile identities."""
+    import numpy as np
+
+    from configs.constants import QUANTILES
+
+    q = np.asarray(QUANTILES, dtype="f4")
+    if pred_q.shape != (*obs.shape, len(q)):
+        raise ValueError("Expected seven quantiles per target")
+    valid = np.isfinite(obs) & np.isfinite(pred_q).all(-1)
+    pred = pred_q[valid]
+    err = obs[valid, None] - pred
+    losses = np.maximum(q * err, (q - 1) * err).mean(0) if len(pred) else np.full(len(q), np.nan)
+    result = {f"pinball_q{int(round(100 * level)):02}": float(v) for level, v in zip(q, losses)}
+    result.update(
+        pinball=float(losses.mean()), crps_approx=float(2 * losses.mean()), n_prob=int(valid.sum())
+    )
+    # Piecewise linear integration with zero loss at probability 0 and 1.
+    gaps = np.diff(np.r_[0.0, q, 1.0])
+    result["crps_trapezoid"] = float(np.dot(losses, gaps[:-1] + gaps[1:]))
+    for coverage, i in ((80, 1), (90, 0)):
+        lo, hi = pred[:, i], pred[:, -i - 1]
+        result[f"picp_{coverage}"] = (
+            float(((lo <= obs[valid]) & (obs[valid] <= hi)).mean()) if len(pred) else np.nan
+        )
+        result[f"mpiw_{coverage}"] = float((hi - lo).mean()) if len(pred) else np.nan
+    return result

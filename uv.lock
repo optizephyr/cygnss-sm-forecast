@@ -559,6 +559,7 @@ dependencies = [
     { name = "pyarrow" },
     { name = "pyproj", version = "3.7.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "pyproj", version = "3.8.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pyshp" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "rasterio", version = "1.4.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -613,6 +614,7 @@ requires-dist = [
     { name = "pandas", specifier = ">=2.2" },
     { name = "pyarrow", specifier = ">=15.0" },
     { name = "pyproj", specifier = ">=3.6" },
+    { name = "pyshp", specifier = ">=2.3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "python-dotenv", specifier = ">=1.0" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -2025,6 +2027,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/9a/8c/010481b3629eb70f8c8c433d706207b1ec91fdb76fc10cf4ec1d92f51bdd/pyproj-3.8.0-cp312-cp312-win32.whl", hash = "sha256:7914e83760284e4d8d3b6b2a6845c21270a07f214bfd89344d45f9ab63e1b4b5", size = 6295859, upload-time = "2026-09-05T20:03:24.738Z" },
     { url = "https://files.pythonhosted.org/packages/b7/d7/2c861a429581577a441e03020d27274812d7969748f5951d972f6e34597f/pyproj-3.8.0-cp312-cp312-win_amd64.whl", hash = "sha256:0556ce011e1530aea2084a12e39dc9c6ccd25a16c1db5457f39bf83161e7c301", size = 6714045, upload-time = "2026-09-05T20:03:26.863Z" },
     { url = "https://files.pythonhosted.org/packages/09/bb/2d1ff197922cfe106f204041503fb8039d2cee9c34c2a61a0b65f4121b4c/pyproj-3.8.0-cp312-cp312-win_arm64.whl", hash = "sha256:a792112106471f97c3f74b51639068388c9ad0605cc1ca100f11fd0bf47a004e", size = 6663720, upload-time = "2026-09-05T20:03:28.625Z" },
+]
+
+[[package]]
+name = "pyshp"
+version = "3.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/cb/cae1e66f9a3d60746392840f2adba0875ee0a7067caff15cf185cf535d2b/pyshp-3.2.0.tar.gz", hash = "sha256:1dfd0c1e4a6fe8afabf891ff2d51d2ed64be957b4b28c8f8456dc54ab3f81990", size = 2284194, upload-time = "2026-12-14T20:53:43.229Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/d9/44a110077fd8230dad54da29a9bd7f786e14efdfe10a3d6c74c8f66e2ee3/pyshp-3.2.0-py3-none-any.whl", hash = "sha256:c7c1c67d04d25533e6a09c014c805a4f012df0ad1b78fb08aa7b8a2612a7ae26", size = 81283, upload-time = "2026-12-14T20:53:42.007Z" },
 ]
 
 [[package]]

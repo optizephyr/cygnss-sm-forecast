@@ -549,7 +549,7 @@ def run_ingest(
         )
     else:
         print(
-            f"[run_ingest] SMAP L4 GeoTIFFs skipped (smapl4_source='none'; "
+            "[run_ingest] SMAP L4 GeoTIFFs skipped (smapl4_source='none'; "
             "use smap_l4_native for Option A native 4x4 or pass --smapl4-source gee for Option B)."
         )
 

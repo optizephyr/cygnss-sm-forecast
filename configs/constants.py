@@ -178,6 +178,7 @@ LAND_FRAC_MIN: float = 0.50
 CYGNSS_VALID_RATE_MIN: float = 0.15
 CYGNSS_TRAIN_MIN_RAW_DAYS: int = 274  # ceil(0.15 * 1,826 training calendar days, raw QC-valid obs only)
 SITE_DAILY_MIN_HOURS: int = 18
+SITE_MIN_TRAIN_DAYS_PER_YEAR: int = 180  # Independent annual coverage criterion
 SITE_MIN_TRAIN_YEARS: int = 3
 SITE_TEST_VALID_RATE_MIN: float = 0.70
 SITE_MIN_PAIRED_DAYS: int = 180

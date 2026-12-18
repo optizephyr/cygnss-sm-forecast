@@ -90,8 +90,10 @@ class EncDecEALSTMForecaster(nn.Module):
         dropout: float = 0.2,
         probabilistic: bool = False,
         quantiles: tuple[float, ...] = QUANTILES,
+        lead0: bool = False,
     ) -> None:
         super().__init__()
+        self.lead0 = lead0
         self.probabilistic = probabilistic
         self.quantiles = quantiles
         self.enc_cell = EALSTMCell(c_hist, c_static, hidden_size)
@@ -106,6 +108,8 @@ class EncDecEALSTMForecaster(nn.Module):
         x_fut: torch.Tensor,
         x_static: torch.Tensor,
     ) -> torch.Tensor:
+        if self.lead0:
+            x_fut = torch.zeros_like(x_fut[:, :1])
         batch, t_in, _ = x_hist.shape
         t_out = x_fut.shape[1]
         device = x_hist.device

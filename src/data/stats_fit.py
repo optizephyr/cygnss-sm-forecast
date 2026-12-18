@@ -121,6 +121,20 @@ def convert_amsr2_sm_to_volumetric(
     return arr.astype(np.float32), "m^3/m^3"
 
 
+def _window_quantiles(values, counts):
+    """Vectorized linear nanquantiles along time, including ragged satellite samples."""
+    import numpy as np
+
+    ordered = np.sort(np.moveaxis(values, 0, -1), axis=-1)
+    for q in (DRY_QUANTILE, WET_QUANTILE):
+        rank = np.maximum(counts - 1, 0) * q
+        left = np.floor(rank).astype(int)
+        right = np.ceil(rank).astype(int)
+        a = np.take_along_axis(ordered, left[..., None], -1)[..., 0]
+        b = np.take_along_axis(ordered, right[..., None], -1)[..., 0]
+        yield a + (rank - left) * (b - a)
+
+
 def fit_train_stats(
     data: object,
     dates: list[date] | list[str],
@@ -182,9 +196,8 @@ def fit_train_stats(
             ok = cnt >= min_valid_samples
             if np.any(ok):
                 with np.errstate(all="ignore"):
-                    w_mean = np.nanmean(win_arr, axis=0)
-                    w_q20 = np.nanpercentile(win_arr, DRY_QUANTILE * 100.0, axis=0)
-                    w_q80 = np.nanpercentile(win_arr, WET_QUANTILE * 100.0, axis=0)
+                    w_mean = np.nansum(win_arr, axis=0) / np.maximum(cnt, 1)
+                    w_q20, w_q80 = _window_quantiles(win_arr, cnt)
                 clim[target_doy] = np.where(ok, w_mean, clim[target_doy])
                 q20_doy[target_doy] = np.where(ok, w_q20, q20_doy[target_doy])
                 q80_doy[target_doy] = np.where(ok, w_q80, q80_doy[target_doy])
@@ -200,7 +213,7 @@ def fit_train_stats(
                 ok61 = need_fb & (cnt61 >= min_valid_samples)
                 if np.any(ok61):
                     with np.errstate(all="ignore"):
-                        m61 = np.nanmean(win61, axis=0)
+                        m61 = np.nansum(win61, axis=0) / np.maximum(cnt61, 1)
                     clim[target_doy] = np.where(ok61, m61, clim[target_doy])
                     fb_code[target_doy] = np.where(ok61, 1, fb_code[target_doy])
 

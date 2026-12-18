@@ -17,7 +17,6 @@ from configs.constants import (
     DATE_END,
     DATE_START,
     GEE_NODATA_VALUE,
-    GRID_CELL_M,
     GRID_X0_M,
     GRID_Y0_M,
     PREPROCESS_SCHEMA_VERSION,

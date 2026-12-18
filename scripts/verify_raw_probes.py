@@ -17,7 +17,11 @@ from pathlib import Path
 import numpy as np
 
 from configs.constants import GRID_CELL_M, GRID_NCOLS, GRID_NROWS, GRID_X0_M, GRID_Y0_M, REGIONS
-from src.utils.grid import ease2_xy_to_lonlat_scalar, expected_canvas_geotransform, rowcol_to_xy_center
+from src.utils.grid import (
+    ease2_xy_to_lonlat_scalar,
+    expected_canvas_geotransform,
+    rowcol_to_xy_center,
+)
 
 
 def inspect_geotiff(tif_path: Path, region: str) -> dict:
@@ -115,6 +119,35 @@ def inspect_smapl4_h5(h5_path: Path) -> dict:
     }
 
 
+def inspect_daily_sources():
+    """Inspect one real file per product and inventory calendar gaps and overlaps."""
+    from configs.paths import RAW_SOURCE_DIRS
+    from src.data.daily import ISO
+    from src.data.insitu import probe as probe_ismn
+    from src.data.satellites import PRODUCTS, inventory, probe
+
+    result = {}
+    for product in PRODUCTS:
+        files, skipped = inventory(product)
+        first = next(iter(next(iter(files.values())).values()))[0]
+        result[product] = {
+            "sample": probe(product, first),
+            "days": len(files),
+            "missing_dates": sorted(set(ISO.tolist()) - files.keys()),
+            "out_of_range": skipped,
+            "duplicates": {
+                day + orbit: [p.name for p in paths]
+                for day, daily in files.items()
+                for orbit, paths in daily.items()
+                if len(paths) > 1
+            },
+        }
+    result["ismn"] = [probe_ismn(p) for p in sorted(RAW_SOURCE_DIRS["ismn_insitu"].glob("*/*.zip"))]
+    if not result["ismn"]:
+        raise FileNotFoundError("Missing ISMN archives")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify GEE GeoTIFFs or native SPL4SMGP v008 HDF5 files.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -126,11 +159,25 @@ def main() -> None:
     p_h5 = sub.add_parser("smapl4-h5", help="Inspect a native NASA SPL4SMGP v008 HDF5 granule.")
     p_h5.add_argument("--path", type=Path, required=True)
 
+    for product in ("cyg", "smap", "amsr2", "ismn"):
+        sub.add_parser(product).add_argument("--path", type=Path, required=True)
+
+    sub.add_parser("daily", help="Inspect satellites and both ISMN regions.")
     args = parser.parse_args()
-    if args.cmd == "geotiff":
+    if args.cmd == "daily":
+        res = inspect_daily_sources()
+    elif args.cmd == "geotiff":
         res = inspect_geotiff(args.path, args.region)
-    else:
+    elif args.cmd == "smapl4-h5":
         res = inspect_smapl4_h5(args.path)
+    elif args.cmd == "ismn":
+        from src.data.insitu import probe
+
+        res = probe(args.path)
+    else:
+        from src.data.satellites import probe
+
+        res = probe(args.cmd, args.path)
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 

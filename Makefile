@@ -1,6 +1,6 @@
 .PHONY: setup setup-all init-dirs check-env test lint ingest-gee ingest-nwp-gee
 
-PYTHON ?= uv run python
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,uv run --extra dev python)
 REGION ?= r1_us
 
 setup:
@@ -16,10 +16,10 @@ check-env:
 	$(PYTHON) -c "import torch, lightgbm, zarr, rasterio, pyproj, xarray; from configs.paths import summary; print(summary()); print('Torch:', torch.__version__, 'CUDA:', torch.cuda.is_available(), 'MPS:', torch.backends.mps.is_available())"
 
 test:
-	$(PYTHON) -m unittest discover -s src/tests -v
+	$(PYTHON) -m pytest src/tests
 
 lint:
-	uv run ruff check configs src
+	$(PYTHON) -m ruff check configs src
 
 ingest-gee:
 	$(PYTHON) -m src.data.ingest_gee --region $(REGION)

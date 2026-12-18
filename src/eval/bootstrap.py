@@ -41,10 +41,13 @@ class BootstrapDiffResult:
     degraded_below_zero: bool
     below_delta_upper: bool
     equivalent_within_delta: bool
+    p_value: float = float("nan")
     n_valid_resamples: int = BOOTSTRAP_N
     valid_resample_frac: float = 1.0
     tail_sensitive_to_missing: bool = False
-    status: str = "ok"  # "ok" | "obs_inestimable" | "ci_inestimable_low_valid" | "ci_inestimable_tail_risk"
+    status: str = (
+        "ok"  # "ok" | "obs_inestimable" | "ci_inestimable_low_valid" | "ci_inestimable_tail_risk"
+    )
 
     @property
     def significant_05(self) -> bool:
@@ -250,6 +253,17 @@ def moving_block_bootstrap_calendar(
         alpha=alpha,
         tost_alpha=tost_alpha,
         delta=delta,
+        p_value=min(
+            1.0,
+            2
+            * (
+                1
+                + min(int((valid_samples <= 0).sum()), int((valid_samples >= 0).sum()))
+                + n_resamples
+                - n_valid
+            )
+            / (n_resamples + 1),
+        ),
         significant_two_sided=bool(sig_two),
         improved_above_zero=bool(imp_zero),
         improved_above_delta=bool(imp_delta),
@@ -263,7 +277,9 @@ def moving_block_bootstrap_calendar(
     )
 
 
-def evaluate_fixed_sequence_leads(results_by_lead: dict[int, BootstrapDiffResult]) -> dict[str, Any]:
+def evaluate_fixed_sequence_leads(
+    results_by_lead: dict[int, BootstrapDiffResult],
+) -> dict[str, Any]:
     """Fixed-sequence confirmatory evaluation from Day 1 upward; stops at first failed or inestimable lead.
 
     If Day 1 passes, Day 2 fails, and Day 3 passes, `confirmatory_lead_days` is strictly `1`

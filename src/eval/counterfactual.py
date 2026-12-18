@@ -25,12 +25,18 @@ def apply_cf1_smap_freq(
     smap_valid_mask,
     valid_land_mask,
     max_age_days: int = SAT_MAX_AGE_DAYS,
+    exclude_center_3x3: bool = False,
 ):
     """Exp 5A (frozen sensitivity): intersect CYGNSS with SMAP valid mask and recompute 5 channels."""
     import numpy as np
 
     masked_cyg = np.where(np.asarray(smap_valid_mask, dtype=bool), cyg_z_anom, np.nan)
-    return encode_satellite_5ch(masked_cyg, valid_land_mask, max_age_days=max_age_days)
+    return encode_satellite_5ch(
+        masked_cyg,
+        valid_land_mask,
+        max_age_days=max_age_days,
+        exclude_center_3x3=exclude_center_3x3,
+    )
 
 
 def _resolve_target_sat_indices(schema: FeatureSchema, sat: str) -> list[int]:
@@ -117,9 +123,10 @@ def apply_cf3_shuffle(
         cols = list(range(5))
 
     rng = np.random.default_rng(seed)
-    for b in range(out.shape[0]):
-        perm = rng.permutation(out.shape[1])
-        out[b][:, cols] = out[b][perm][:, cols]
+    n_batch, t_in = out.shape[0], out.shape[1]
+    perms = np.argsort(rng.random((n_batch, t_in)), axis=1)
+    target_view = out[:, :, cols]
+    out[:, :, cols] = np.take_along_axis(target_view, perms[:, :, None], axis=1)
     return out
 
 
@@ -167,7 +174,9 @@ def apply_latest_matched_sparse_hist(
     if arr.ndim != 3:
         raise ValueError(f"Expected 3D (T, H, W) array, got {arr.shape}")
     if ref_idx < hist_len - 1 or ref_idx >= arr.shape[0]:
-        raise ValueError(f"ref_idx={ref_idx} out of valid range [{hist_len - 1}, {arr.shape[0] - 1}]")
+        raise ValueError(
+            f"ref_idx={ref_idx} out of valid range [{hist_len - 1}, {arr.shape[0] - 1}]"
+        )
 
     lookback_start = max(0, ref_idx - (hist_len - 1) - max_age_days)
     causal_slice = arr[lookback_start : ref_idx + 1]  # strictly <= ref_idx

@@ -75,13 +75,16 @@ def apply_conservative_normed(
 
 def canvas_edges(region):
     import numpy as np
+
     from configs.constants import GRID_CELL_M, GRID_X0_M, GRID_Y0_M
 
     spec = REGIONS[region]
     r, b = spec.canvas_rows
     c, e = spec.canvas_cols
-    return (GRID_X0_M + np.arange(c, e+1)*GRID_CELL_M,
-            GRID_Y0_M - np.arange(r, b+1)*GRID_CELL_M)
+    return (
+        GRID_X0_M + np.arange(c, e + 1) * GRID_CELL_M,
+        GRID_Y0_M - np.arange(r, b + 1) * GRID_CELL_M,
+    )
 
 
 def axis_overlap(source, dest):
@@ -95,48 +98,55 @@ def axis_overlap(source, dest):
     reverse = edges[0] > edges[-1]
     if reverse:
         edges = edges[::-1]
-    if not (np.diff(edges)>0).all():
+    if not (np.diff(edges) > 0).all():
         raise ValueError("Non-monotonic source edges")
     rows, cols, lengths = [], [], []
-    for i,(a,b) in enumerate(zip(dest[:-1],dest[1:])):
-        lo,hi = sorted((a,b))
-        j = np.arange(max(0,edges.searchsorted(lo,'right')-1), min(len(edges)-1,edges.searchsorted(hi)))
-        rows.extend([i]*len(j))
-        cols.extend(len(edges)-2-j if reverse else j)
-        lengths.extend(np.minimum(edges[j+1],hi)-np.maximum(edges[j],lo))
-    return csr_matrix((lengths,(rows,cols)),shape=(len(dest)-1,len(edges)-1))
+    for i, (a, b) in enumerate(zip(dest[:-1], dest[1:])):
+        lo, hi = sorted((a, b))
+        j = np.arange(
+            max(0, edges.searchsorted(lo, "right") - 1), min(len(edges) - 1, edges.searchsorted(hi))
+        )
+        rows.extend([i] * len(j))
+        cols.extend(len(edges) - 2 - j if reverse else j)
+        lengths.extend(np.minimum(edges[j + 1], hi) - np.maximum(edges[j], lo))
+    return csr_matrix((lengths, (rows, cols)), shape=(len(dest) - 1, len(edges) - 1))
 
 
-def build_conservative_weights(lon_edges,lat_edges,region,src_name=None,*,factorized=False):
+def build_conservative_weights(lon_edges, lat_edges, region, src_name=None, *, factorized=False):
     """Exact EPSG:4326 rectangle intersections in cylindrical equal area, in m².
 
     For high resolution grids cache the two CSR factors as a block diagonal
     matrix, avoiding a billion-entry Kronecker product.
     """
     import hashlib
-    import numpy as np
-    from scipy import sparse
-    from pyproj import Transformer
 
-    x,y=canvas_edges(region)
-    tr=Transformer.from_crs(4326,6933,always_xy=True)
-    sx=tr.transform(lon_edges,np.zeros_like(lon_edges))[0]
-    sy=tr.transform(np.zeros_like(lat_edges),lat_edges)[1]
-    h,w=REGIONS[region].canvas_shape
+    import numpy as np
+    from pyproj import Transformer
+    from scipy import sparse
+
+    x, y = canvas_edges(region)
+    tr = Transformer.from_crs(4326, 6933, always_xy=True)
+    sx = tr.transform(lon_edges, np.zeros_like(lon_edges))[0]
+    sy = tr.transform(np.zeros_like(lat_edges), lat_edges)[1]
+    h, w = REGIONS[region].canvas_shape
     if src_name:
-        path=regrid_weights_path(src_name,region)
-        stamp=path.with_suffix(".sha256")
-        key=hashlib.sha256(str(factorized).encode())
-        for axis in (sx,sy,x,y):
-            key.update(np.asarray(axis,dtype='<f8').tobytes())
-        if path.exists() and stamp.exists() and stamp.read_text()==key.hexdigest():
-            mat=load_weights(src_name,region)
+        path = regrid_weights_path(src_name, region)
+        stamp = path.with_suffix(".sha256")
+        key = hashlib.sha256(str(factorized).encode())
+        for axis in (sx, sy, x, y):
+            key.update(np.asarray(axis, dtype="<f8").tobytes())
+        if path.exists() and stamp.exists() and stamp.read_text() == key.hexdigest():
+            mat = load_weights(src_name, region)
             if factorized:
-                return mat[:h,:len(sy)-1],mat[h:,len(sy)-1:]
+                return mat[:h, : len(sy) - 1], mat[h:, len(sy) - 1 :]
             return mat
-    wy,wx=axis_overlap(sy,y),axis_overlap(sx,x)
-    mat=sparse.block_diag((wy,wx),format='csr') if factorized else sparse.kron(wy,wx,format='csr')
+    wy, wx = axis_overlap(sy, y), axis_overlap(sx, x)
+    mat = (
+        sparse.block_diag((wy, wx), format="csr")
+        if factorized
+        else sparse.kron(wy, wx, format="csr")
+    )
     if src_name:
-        save_weights(mat,src_name,region)
+        save_weights(mat, src_name, region)
         stamp.write_text(key.hexdigest())
-    return (wy,wx) if factorized else mat
+    return (wy, wx) if factorized else mat
