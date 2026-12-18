@@ -48,7 +48,7 @@ from src.utils.time_utils import date_range
 
 NWP_GEE_VARS: tuple[str, ...] = ("nwp_tp", "nwp_t2m", "nwp_d2m", "nwp_ssrd")
 NWP_GEE_BOUND_KINDS: dict[str, str] = {
-    "nwp_tp": "tp",
+    "nwp_tp": "tp_nwp",
     "nwp_t2m": "t2m",
     "nwp_d2m": "d2m",
     "nwp_ssrd": "ssrd",

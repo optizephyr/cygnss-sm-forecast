@@ -222,6 +222,7 @@ PHYSICAL_BOUNDS: dict[str, tuple[float, float]] = {
     "sm_era5": (SM_MIN_VALID, SM_MAX_VALID_ERA5),
     "sm_smapl4": (SM_MIN_VALID, SM_MAX_VALID_SMAPL4),
     "tp": (0.0, 1000.0),  # Engineering ceiling accommodating extreme tropical cyclone rainfall (native 8yr max 618 mm/d; 36km upper bound 587 mm/d)
+    "tp_nwp": (0.0, 1500.0),  # Engineering ceiling for NOAA/GFS0P25 canvas including offshore tropical cyclone ocean cells (r2_au ocean max 1209.94 mm/d; land <1000)
     "t2m": (220.0, 335.0),
     "d2m": (200.0, 325.0),
     "ssrd": (0.0, 500.0),

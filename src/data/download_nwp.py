@@ -229,8 +229,34 @@ def download_tigge_chunked(
                 continue
             print(f"[tigge chunk {idx}/{len(chunks)}] Submitting {region} {c_start}..{c_end} -> {target.name}")
             tmp = target.with_suffix(".grib2.part")
-            client.retrieve(dataset_name, payload, str(tmp))
-            os.replace(tmp, target)
+            import time
+
+            import requests
+
+            max_retries = 20
+            for attempt in range(1, max_retries + 1):
+                try:
+                    client.retrieve(dataset_name, payload, str(tmp))
+                    os.replace(tmp, target)
+                    break
+                except (requests.RequestException, OSError, TimeoutError) as exc:
+                    if tmp.exists():
+                        tmp.unlink(missing_ok=True)
+                    if attempt == max_retries:
+                        raise
+                    wait_s = min(300, 30 * attempt)
+                    print(
+                        f"[tigge chunk {idx}/{len(chunks)}] Retry {attempt}/{max_retries - 1} "
+                        f"for {target.name} after {type(exc).__name__}: sleeping {wait_s}s"
+                    )
+                    time.sleep(wait_s)
+                    if client is not None and not hasattr(client, "_is_mock"):
+                        try:
+                            import cdsapi
+
+                            client = cdsapi.Client(url=ecds_url)
+                        except Exception:
+                            pass
             print(f"[tigge chunk {idx}/{len(chunks)}] Saved {target.name} ({target.stat().st_size} bytes)")
             saved.append(target)
     return saved
