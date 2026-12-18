@@ -332,3 +332,137 @@ def test_track_domain_and_network(tmp_path, monkeypatch):
         a = pd.read_parquet(tmp_path / "r1_us" / f"pixel_sites_{track}_daily.parquet")
         assert len(a) == 1 and a.network.iloc[0] == "SCAN+USCRN"
         assert a[col].iloc[0] == pytest.approx(expected)
+
+
+def test_oznet_official_xls_utc_conversion_and_qc(tmp_path, monkeypatch):
+    import datetime as dt
+
+    import xlrd
+
+    from src.data.insitu import oznet_xls_daily_probes
+
+    class _Cell:
+        def __init__(self, ctype, value):
+            self.ctype = ctype
+            self.value = value
+
+    class _Sheet:
+        def __init__(self, rows):
+            self._rows = rows
+            self.nrows = len(rows)
+            self.ncols = len(rows[0])
+
+        def cell(self, r, c):
+            v = self._rows[r][c]
+            if r >= 3 and c == 0:
+                return _Cell(xlrd.XL_CELL_DATE, v)
+            return _Cell(xlrd.XL_CELL_NUMBER, v)
+
+        def cell_value(self, r, c):
+            return self._rows[r][c]
+
+    class _Book:
+        datemode = 0
+
+        def __init__(self, sheet):
+            self._sheet = sheet
+
+        def sheet_names(self):
+            return ["20min Data"]
+
+        def sheet_by_name(self, name):
+            assert name == "20min Data"
+            return self._sheet
+
+    # Official OzNet timestamps are AEST (UTC+10) at the END of each 20-min interval.
+    # - 2018-08-01 10:00 AEST = [2018-07-31 23:40, 24:00) UTC -> previous UTC day (ignored on 08-01)
+    # - 2018-08-01 10:20, 10:40, 11:00 AEST = hour 00 of 2018-08-01 UTC
+    # - 2018-08-02 10:00 AEST = [2018-08-01 23:40, 24:00) UTC -> hour 23 of 2018-08-01 (not 08-02)
+    rows = [
+        ["YANCO (Y3)", "", "", "", "", "", "", ""],
+        ["DATE-TIME", "Temp 4cm", "Temp 15cm", "SM 4cm", "SM 15cm", "SM 45cm", "SM 75cm", "Rain"],
+        ["", "(C)", "(C)", "mSec", "mSec", "mSec", "mSec", "(mm)"],
+    ]
+    excel_epoch = dt.datetime(1899, 12, 30)
+
+    def add_row(ts_aest, t4, t15, sm5, sm30=25.0, sm60=30.0, sm90=35.0):
+        serial = (ts_aest - excel_epoch).total_seconds() / 86400.0
+        rows.append([serial, t4, t15, sm5, sm30, sm60, sm90, 0.0])
+
+    # Cross-day boundary record belonging to 2018-07-31 23:00 UTC (must not pollute 2018-08-01)
+    add_row(dt.datetime(2018, 8, 1, 10, 0), -99.0, 12.0, 99.0)
+    # Hour 00 of 2018-08-01 UTC: 10:20 (10%), 10:40 (20%), 11:00 (30%) -> hour mean = 20%
+    add_row(dt.datetime(2018, 8, 1, 10, 20), -99.0, 12.0, 10.0)
+    add_row(dt.datetime(2018, 8, 1, 10, 40), -99.0, 12.0, 20.0)
+    add_row(dt.datetime(2018, 8, 1, 11, 0), -99.0, 12.0, 30.0)
+    # Hours 01..16 of 2018-08-01 UTC (16 more hours -> 17 total so far)
+    for h in range(1, 17):
+        add_row(dt.datetime(2018, 8, 1, 10, 20) + dt.timedelta(hours=h), -99.0, 12.0, 20.0)
+    # 2018-08-02 10:00 AEST = hour 23 of 2018-08-01 UTC -> brings 2018-08-01 to 18 hours!
+    add_row(dt.datetime(2018, 8, 2, 10, 0), -99.0, 12.0, 20.0)
+    # Day 2 (2018-08-02 UTC): only 17 hours (10:20..02:20+1) -> below 18h threshold -> NaN
+    for h in range(17):
+        add_row(dt.datetime(2018, 8, 2, 10, 20) + dt.timedelta(hours=h), -99.0, 12.0, 22.0)
+
+    fake_path = tmp_path / "y3_18_wi.xls"
+    fake_path.write_bytes(b"fake")
+    monkeypatch.setattr(xlrd, "open_workbook", lambda _: _Book(_Sheet(rows)))
+
+    sm, hours, mapping = oznet_xls_daily_probes([fake_path])
+    assert hours[5.0].iloc[:2].tolist() == [18, 17]
+    assert sm[5.0].iloc[0] == pytest.approx(0.20)
+    assert sm[30.0].iloc[0] == pytest.approx(0.25)
+    assert sm[60.0].iloc[0] == pytest.approx(0.30)
+    assert sm[90.0].iloc[0] == pytest.approx(0.35)
+    assert np.isnan(sm[5.0].iloc[1])
+    # All 36 valid UTC hours (1 on 07-31, 18 on 08-01, 17 on 08-02) fell back from 2.5cm to 15cm
+    assert "5->15(fallback=36h)" in mapping
+    assert "30->15" in mapping and "30->15(fallback" not in mapping
+
+
+def test_oznet_merge_preserves_ismn_and_tracks_source():
+    from src.data.insitu import CAL, merge_station_probes
+
+    off_sm = pd.DataFrame(np.nan, index=CAL, columns=[5.0, 30.0])
+    off_hr = pd.DataFrame(0, index=CAL, columns=[5.0, 30.0])
+    ismn_sm = pd.DataFrame(np.nan, index=CAL, columns=[5.0, 30.0])
+    ismn_hr = pd.DataFrame(0, index=CAL, columns=[5.0, 30.0])
+
+    # Day 0: official valid on both depths (overrides ISMN)
+    off_sm.iloc[0] = [0.21, 0.31]
+    off_hr.iloc[0] = [24, 24]
+    ismn_sm.iloc[0] = [0.19, 0.29]
+    ismn_hr.iloc[0] = [20, 20]
+    # Day 1: official valid only on 30cm, NaN on 5cm -> ISMN fills 5cm
+    off_sm.iloc[1, 1] = 0.32
+    off_hr.iloc[1, 1] = 24
+    ismn_sm.iloc[1] = [0.15, 0.28]
+    ismn_hr.iloc[1] = [22, 22]
+    # Day 2: official missing completely -> ISMN fills both
+    ismn_sm.iloc[2] = [0.16, 0.27]
+    ismn_hr.iloc[2] = [21, 21]
+
+    sm, hr, src, n_fb = merge_station_probes(off_sm, off_hr, ismn_sm, ismn_hr)
+    assert sm.iloc[0].tolist() == pytest.approx([0.21, 0.31])
+    assert sm.iloc[1].tolist() == pytest.approx([0.15, 0.32])
+    assert sm.iloc[2].tolist() == pytest.approx([0.16, 0.27])
+    assert hr.iloc[1].tolist() == [22, 24]
+    assert src.iloc[:4].tolist() == ["oznet_official", "oznet_official+ismn", "ismn", "missing"]
+    assert n_fb == 3
+
+
+def test_download_oznet_nonzero_exit_on_failure(monkeypatch):
+    from src.data import download_oznet
+
+    monkeypatch.setattr(
+        download_oznet,
+        "download_oznet_yanco",
+        lambda *a, **kw: {"total": 10, "downloaded": 9, "skipped": 0, "failed": 1},
+    )
+    monkeypatch.setattr("sys.argv", ["download_oznet"])
+    with pytest.raises(SystemExit) as exc:
+        download_oznet.main()
+    assert exc.value.code == 1
+
+    monkeypatch.setattr("sys.argv", ["download_oznet", "--allow-partial"])
+    download_oznet.main()

@@ -1,7 +1,10 @@
-"""ISMN separate-files/header ZIP to paired daily station and pixel tracks."""
+"""ISMN separate-files/header ZIP & official OzNet XLS to paired daily station/pixel tracks."""
 
 import argparse
+import json
+import re
 from collections import defaultdict
+from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
@@ -202,11 +205,181 @@ def paired_change(sites, start, end, column):
     return (selected(end) - selected(start)).dropna().groupby(level=PIXEL).mean()
 
 
+OZNET_AEST_OFFSET_HOURS = 10
+OZNET_INTERVAL_MINUTES = 20
+
+
+def _match_oznet_col(header: str) -> tuple[str, float] | None:
+    h = re.sub(r"\s+", " ", header.strip()).lower()
+    if h in ("sm 0-5cm", "sm 4cm", "sm (0-5cm)"):
+        return ("sm", 5.0)
+    if h in ("sm 0-30cm", "sm 15cm"):
+        return ("sm", 30.0)
+    if h in ("sm 30-60cm", "sm 45cm"):
+        return ("sm", 60.0)
+    if h in ("sm 60-90cm", "sm 75cm"):
+        return ("sm", 90.0)
+    if h.startswith("temp 2.5cm") or h.startswith("temp 4cm"):
+        return ("ts", 2.5)
+    if h.startswith("temp 15cm"):
+        return ("ts", 15.0)
+    if h.startswith("temp 45cm"):
+        return ("ts", 45.0)
+    if h.startswith("temp 75cm"):
+        return ("ts", 75.0)
+    return None
+
+
+def oznet_xls_daily_probes(xls_paths: list[Path]):
+    """Parse official OzNet 20-min XLS files (AEST UTC+10, %vol) into UTC daily probes.
+
+    Per OzNet MetaData, each value is averaged over the 20 minutes *prior* to its
+    timestamp, so timestamps are shifted to interval start (-10h AEST->UTC, -20min)
+    before hourly/daily UTC aggregation.
+    """
+    import xlrd
+
+    sm_chunks: dict[float, list[pd.Series]] = defaultdict(list)
+    ts_chunks: dict[float, list[pd.Series]] = defaultdict(list)
+
+    for path in sorted(xls_paths):
+        try:
+            wb = xlrd.open_workbook(str(path))
+        except Exception:
+            continue
+        data_sheets = [s for s in wb.sheet_names() if "20min" in s.lower() or s.lower() == "data"]
+        if not data_sheets:
+            continue
+        sh = wb.sheet_by_name(data_sheets[0])
+        if sh.nrows <= 3:
+            continue
+        col_map = {}
+        for c in range(1, sh.ncols):
+            matched = _match_oznet_col(str(sh.cell_value(1, c)))
+            if matched is not None:
+                col_map[c] = matched
+        if not col_map:
+            continue
+
+        times = []
+        raw_cols: dict[int, list[float]] = {c: [] for c in col_map}
+        for r in range(3, sh.nrows):
+            c0 = sh.cell(r, 0)
+            if c0.ctype != xlrd.XL_CELL_DATE:
+                continue
+            try:
+                dt = xlrd.xldate_as_datetime(c0.value, wb.datemode)
+            except Exception:
+                continue
+            times.append(dt)
+            for c in col_map:
+                v = sh.cell_value(r, c)
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    fv = np.nan
+                raw_cols[c].append(fv)
+
+        if not times:
+            continue
+        # Official OzNet timestamps are AEST without DST (UTC+10) at the END of each
+        # 20-minute averaging window; round to nearest minute first to avoid Excel
+        # float microsecond jitter, then shift to UTC interval start.
+        utc_index = pd.DatetimeIndex(times).round("min") - pd.Timedelta(
+            hours=OZNET_AEST_OFFSET_HOURS, minutes=OZNET_INTERVAL_MINUTES
+        )
+        for c, (kind, depth) in col_map.items():
+            s = pd.Series(raw_cols[c], index=utc_index, dtype=float)
+            s = s.where(s > -90.0)
+            if kind == "sm":
+                # Exclude OzNet zeroed sensor-dropout readings (strictly positive volumetric SM).
+                s = (s / 100.0).where(lambda x: (x > 0.0) & (x <= 1.0))
+                sm_chunks[depth].append(s)
+            else:
+                s = s.where(lambda x: x.between(-50.0, 80.0))
+                ts_chunks[depth].append(s)
+
+    if not sm_chunks or not ts_chunks:
+        return pd.DataFrame(index=CAL), pd.DataFrame(index=CAL), ""
+
+    temp_hr = {}
+    for d, chunks in ts_chunks.items():
+        s_all = pd.concat(chunks)
+        temp_hr[d] = s_all.groupby(s_all.index.floor("h")).mean()
+    sm_out, hours_out, mapping = {}, {}, []
+    for d, chunks in sorted(sm_chunks.items()):
+        target_ts = 2.5 if d <= 8 else 15.0
+        ordered_ts = sorted(temp_hr, key=lambda v: abs(v - target_ts))
+        preferred = ordered_ts[0]
+        a = pd.concat(chunks)
+        a = a.groupby(a.index.floor("h")).mean()
+        ts_series = pd.Series(np.nan, index=a.index, dtype=float)
+        ts_depth = pd.Series(np.nan, index=a.index, dtype=float)
+        for td in ordered_ts:
+            s_td = temp_hr[td].reindex(a.index)
+            fill_mask = ts_series.isna() & s_td.notna()
+            ts_series = ts_series.where(~fill_mask, s_td)
+            ts_depth = ts_depth.where(~fill_mask, td)
+        valid_mask = a.between(0.0, 1.0) & (ts_series > 0.0)
+        used = ts_depth[valid_mask].dropna()
+        a = a.where(valid_mask)
+        daily = a.groupby(a.index.normalize()).agg(["count", "mean"]).reindex(CAL)
+        hours_out[d] = daily["count"].fillna(0).astype(int)
+        sm_out[d] = daily["mean"].where(hours_out[d] >= SITE_DAILY_MIN_HOURS)
+        if used.empty:
+            mapping.append(f"{d:g}->none")
+        else:
+            n_primary = int((used == preferred).sum())
+            fb_counts = {
+                td: int((used == td).sum()) for td in ordered_ts[1:] if (used == td).any()
+            }
+            if not fb_counts:
+                mapping.append(f"{d:g}->{preferred:g}")
+            else:
+                used_depths = ([preferred] if n_primary > 0 else []) + list(fb_counts)
+                joined = "+".join(f"{td:g}" for td in used_depths)
+                mapping.append(f"{d:g}->{joined}(fallback={sum(fb_counts.values())}h)")
+    return pd.DataFrame(sm_out, index=CAL), pd.DataFrame(hours_out, index=CAL), ",".join(mapping)
+
+
+def merge_station_probes(
+    primary_sm: pd.DataFrame,
+    primary_hours: pd.DataFrame,
+    fallback_sm: pd.DataFrame,
+    fallback_hours: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, int]:
+    """Merge official OzNet (priority) and ISMN (fallback) daily probes by date and depth."""
+    depths = sorted(set(primary_sm.columns) | set(fallback_sm.columns))
+    p_sm = primary_sm.reindex(index=CAL, columns=depths)
+    p_hr = primary_hours.reindex(index=CAL, columns=depths).fillna(0).astype(int)
+    f_sm = fallback_sm.reindex(index=CAL, columns=depths)
+    f_hr = fallback_hours.reindex(index=CAL, columns=depths).fillna(0).astype(int)
+
+    use_p = p_sm.notna()
+    use_f = (~use_p) & f_sm.notna()
+    merged_sm = p_sm.where(use_p, f_sm)
+    merged_hr = p_hr.where(use_p, f_hr.where(use_f, p_hr)).astype(int)
+
+    has_p = use_p.any(axis=1)
+    has_f = use_f.any(axis=1)
+    source = pd.Series(
+        np.where(
+            has_p & has_f,
+            "oznet_official+ismn",
+            np.where(has_p, "oznet_official", np.where(has_f, "ismn", "missing")),
+        ),
+        index=CAL,
+    )
+    fallback_cells = int(use_f.to_numpy().sum())
+    return merged_sm, merged_hr, source, fallback_cells
+
+
 def read_stations(region):
     spec = REGIONS[region]
     tr = Transformer.from_crs(4326, 6933, always_xy=True)
 
-    frames = []
+    # 1. Load ISMN ZIP stations first so partial/corrupt official archives never drop ISMN history.
+    ismn_records: dict[tuple[str, str], dict] = {}
     for path in sorted((RAW_SOURCE_DIRS["ismn_insitu"] / region).glob("*.zip")):
         with ZipFile(path) as z:
             for (net, station, lat, lon), files in catalog(z).items():
@@ -218,17 +391,81 @@ def read_stations(region):
                 sm, hours, mapping = daily_probes(z, files, net)
                 if sm.empty:
                     continue
-                a = profile(sm, hours, net)
-                frames.append(
-                    a.assign(
-                        network=net,
-                        station_id=station,
-                        date=CAL,
-                        roi_r=r,
-                        roi_c=c,
-                        sm_to_ts_cm=mapping,
-                    )
+                ismn_records[net, station] = dict(
+                    r=r, c=c, sm=sm, hours=hours, mapping=mapping
                 )
+
+    # 2. Load official OzNet XLS stations and merge per (date, depth) with ISMN fallback.
+    frames = []
+    merged_keys: set[tuple[str, str]] = set()
+    oznet_dir = RAW_SOURCE_DIRS["ismn_insitu"] / region / "oznet_official"
+    meta_file = oznet_dir / "stations_meta.json"
+    if meta_file.is_file():
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        for code, info in sorted(meta.items()):
+            xls_files = sorted((oznet_dir / code).glob("*.xls"))
+            if not xls_files:
+                continue
+            lat, lon = float(info["lat"]), float(info["lon"])
+            station_id = str(info.get("ismn_name", code))
+            x, y = tr.transform(lon, lat)
+            r = int((GRID_Y0_M - y) // GRID_CELL_M) - spec.roi_rows[0]
+            c = int((x - GRID_X0_M) // GRID_CELL_M) - spec.roi_cols[0]
+            if not (0 <= r < spec.roi_shape[0] and 0 <= c < spec.roi_shape[1]):
+                continue
+            sm_off, hours_off, map_off = oznet_xls_daily_probes(xls_files)
+            ismn_entry = ismn_records.get(("OZNET", station_id))
+            if sm_off.empty and ismn_entry is None:
+                continue
+            if ismn_entry is not None:
+                merged_keys.add(("OZNET", station_id))
+                sm, hours, source, n_fb = merge_station_probes(
+                    sm_off, hours_off, ismn_entry["sm"], ismn_entry["hours"]
+                )
+                mapping = (
+                    f"official:{map_off};ismn:{ismn_entry['mapping']}(filled={n_fb}d)"
+                    if n_fb > 0
+                    else f"official:{map_off}"
+                )
+            else:
+                sm, hours = sm_off, hours_off
+                source = pd.Series(
+                    np.where(sm.notna().any(axis=1), "oznet_official", "missing"), index=CAL
+                )
+                mapping = f"official:{map_off}"
+            if sm.empty:
+                continue
+            a = profile(sm, hours, "OZNET")
+            frames.append(
+                a.assign(
+                    network="OZNET",
+                    station_id=station_id,
+                    date=CAL,
+                    roi_r=r,
+                    roi_c=c,
+                    sm_to_ts_cm=mapping,
+                    data_source=source.to_numpy(),
+                )
+            )
+
+    # 3. Emit remaining ISMN-only stations (USCRN, SCAN, and non-Yanco OZNET sites).
+    for (net, station), rec in ismn_records.items():
+        if (net, station) in merged_keys:
+            continue
+        sm, hours = rec["sm"], rec["hours"]
+        a = profile(sm, hours, net)
+        source = pd.Series(np.where(sm.notna().any(axis=1), "ismn", "missing"), index=CAL)
+        frames.append(
+            a.assign(
+                network=net,
+                station_id=station,
+                date=CAL,
+                roi_r=rec["r"],
+                roi_c=rec["c"],
+                sm_to_ts_cm=rec["mapping"],
+                data_source=source.to_numpy(),
+            )
+        )
     if not frames:
         raise ValueError("No ISMN stations in ROI")
     return frames

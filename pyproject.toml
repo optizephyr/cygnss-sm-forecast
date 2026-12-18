@@ -29,6 +29,7 @@ dependencies = [
     "lightgbm>=4.3",
     "torch>=2.2",
     "pyshp>=2.3",
+    "xlrd>=2.0",
 ]
 
 [project.optional-dependencies]
