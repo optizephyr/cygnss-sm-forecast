@@ -549,6 +549,7 @@ name = "cygnss-sm-forecast"
 version = "0.2.0"
 source = { editable = "." }
 dependencies = [
+    { name = "filelock" },
     { name = "h5py" },
     { name = "lightgbm" },
     { name = "netcdf4" },
@@ -605,6 +606,7 @@ requires-dist = [
     { name = "cfgrib", marker = "extra == 'download'", specifier = ">=0.9.10" },
     { name = "earthaccess", marker = "extra == 'download'", specifier = ">=0.9" },
     { name = "ecmwf-api-client", marker = "extra == 'download'", specifier = ">=1.6" },
+    { name = "filelock", specifier = ">=3.13" },
     { name = "h5py", specifier = ">=3.10" },
     { name = "ipykernel", marker = "extra == 'dev'", specifier = ">=6.29" },
     { name = "lightgbm", specifier = ">=4.3" },

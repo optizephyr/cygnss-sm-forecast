@@ -22,6 +22,7 @@ dependencies = [
     "shapely>=2.0",
     "netCDF4>=1.6.5",
     "h5py>=3.10",
+    "filelock>=3.13",
     "PyYAML>=6.0",
     "python-dotenv>=1.0",
     "tqdm>=4.66",
