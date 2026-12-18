@@ -277,11 +277,13 @@ def assert_model_param_contract(
 
 
 class FastPixelTensorCache:
-    """Bit-for-bit equivalent vectorized pixel-sequence extractor for zero-latency S1/S2 datasets.
+    """Bit-for-bit equivalent vectorized pixel-sequence extractor for S1, S2, and S3 datasets.
 
-    Pre-encodes the full UTC calendar once and slices to active `ds.pixels` (~2.4k pixels in R1),
-    reducing per-epoch sampling overhead by ~100x while staying mathematically identical to
-    `PixelSequenceDataset[i]`. For latency > 0 or Stage 3, falls back to per-date `ds.fields(ref)`.
+    Pre-encodes the full UTC calendar (and split-bounded Stage-3 NWP slabs) once and slices to
+    active `ds.pixels` (~2.4k pixels in R1), supporting arbitrary fixed-calendar satellite
+    latencies, Stage-3 `fixed`/`rolling` history meteorology, and `swap_rain` while staying
+    mathematically identical to `PixelSequenceDataset[i]`. Only `latest_matched_sparse=True`
+    falls back to per-date `ds.fields(ref)`.
     """
 
     def __init__(self, ds: PixelSequenceDataset, *, spatial=False) -> None:
@@ -311,65 +313,186 @@ class FastPixelTensorCache:
         ]  # (365, N_pix)
 
         self.spatial = spatial
-        ds.cache_nwp()
         if spatial:
             from src.data.dataset import UNetPatchDataset
 
+            ds.cache_nwp()
             self.patches = UNetPatchDataset(ds)
             return
+        self.max_age = ds.age
         self._dates = {}
-        # Check whether full-calendar fast path applies (Stage 1 or Stage 2 with zero latency)
-        self.fast_mode = (
-            not ds.latest_matched_sparse
-            and (ds.stage in ("s1", "s2"))
-            and all(ds.latencies.get(s, 0) == 0 for s in ds.schema.active_satellites)
-        )
+        self.fast_mode = not ds.latest_matched_sparse
         if not self.fast_mode:
+            ds.cache_nwp()
             return
 
         t_total = len(DATES)
         all_days = np.arange(t_total, dtype=np.int32)
-        # 1. Pre-encode each active satellite once on the full calendar (bit-for-bit identical for latency=0)
+        # 1. Pre-encode each active satellite once on the full calendar.
+        # Zero-latency satellites go directly into `hist_daily`; nonzero-latency satellites also
+        # retain causal `(days_since, days_since3)` state for exact O(latency) reconstruction.
         self.hist_daily = np.zeros(
             (t_total, self.n_pixels, len(ds.schema.hist_channels)), dtype=np.float32
         )
+        self.latency_sats: list[tuple[int, int, Any, Any, Any]] = []
         for sat, arr in ds.sat.items():
             z = ds._z(sat + "_sm", arr[:], all_days)
             if sat == "cyg" and ds.sub_step_days > 1:
                 z[(all_days - ds.sub_phase) % ds.sub_step_days != 0] = np.nan
-            enc = encode_satellite_5ch(
-                z,
-                ds.land,
-                max_age_days=ds.age,
-                exclude_center_3x3=ds.exclude,
-            )  # (T, 5, H, W)
+            latency = ds.latencies.get(sat, 0)
             offset = ds.schema.hist_channels.index(sat + "_val")
-            self.hist_daily[:, :, offset : offset + 5] = np.moveaxis(
-                enc[:, :, self.rows, self.cols], 1, -1
-            )
+            if latency == 0:
+                enc = encode_satellite_5ch(
+                    z,
+                    ds.land,
+                    max_age_days=ds.age,
+                    exclude_center_3x3=ds.exclude,
+                )  # (T, 5, H, W)
+                self.hist_daily[:, :, offset : offset + 5] = np.moveaxis(
+                    enc[:, :, self.rows, self.cols], 1, -1
+                )
+            else:
+                enc, d_all, d3_all = encode_satellite_5ch(
+                    z,
+                    ds.land,
+                    max_age_days=ds.age,
+                    exclude_center_3x3=ds.exclude,
+                    return_state=True,
+                )
+                enc_pix = np.ascontiguousarray(
+                    np.moveaxis(enc[:, :, self.rows, self.cols], 1, -1), dtype=np.float32
+                )
+                np.nan_to_num(enc_pix, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                d_pix = np.ascontiguousarray(d_all[:, self.rows, self.cols], dtype=np.int16)
+                d3_pix = np.ascontiguousarray(d3_all[:, self.rows, self.cols], dtype=np.int16)
+                self.latency_sats.append((offset, latency, enc_pix, d_pix, d3_pix))
 
-        # 2. Precompute ERA5 meteorology daily standardized array on active pixels (Stage 2)
-        if ds.stage == "s2":
-            met_vars = ("log_tp", "t2m", "d2m", ds.schema.rad_mode)
+        # 2. Precompute ERA5 meteorology (Stage 2: 4 ch; Stage 3: 5 ch incl. log_tp_3x3)
+        self.met_daily = None
+        self.nwp_pix = None
+        self.nwp_fut_missing = None
+        self.nwp_first_init = 0
+        self.s3_rolling = False
+        self.swap_rain = None
+        self.swap_start = 0
+        self.lag5_sm_daily = None
+        self._s3_h5_leads = np.arange(5, dtype=np.int32)
+        self._s3_f_leads = np.arange(self.horizon, dtype=np.int32)
+        self._s3_roll_offsets = np.arange(-5, 0, dtype=np.int32)
+        self._s3_swap_offsets = np.arange(-4, 1, dtype=np.int32)
+
+        if ds.stage in ("s2", "s3"):
+            met_vars = (
+                ("log_tp", "t2m", "d2m", ds.schema.rad_mode)
+                if ds.stage == "s2"
+                else ("log_tp", "t2m", "d2m", ds.schema.rad_mode, "log_tp_3x3")
+            )
+            raw_tp_era5 = ds.met["met_tp"][:]
             met_ch = []
             for var in met_vars:
-                raw = ds.met["met_" + ("tp" if var == "log_tp" else var)][:]
                 if var == "log_tp":
-                    raw = log_rain(raw, False, land=ds.land)
+                    raw = log_rain(raw_tp_era5, False, land=ds.land)
+                elif var == "log_tp_3x3":
+                    raw = np.empty((t_total, *ds.land.shape), dtype=np.float32)
+                    for c0 in range(0, t_total, 512):
+                        c1 = min(c0 + 512, t_total)
+                        raw[c0:c1] = log_rain(raw_tp_era5[c0:c1], True, land=ds.land)
+                else:
+                    raw = ds.met["met_" + var][:]
                 z_met = ds._z("met_" + var, raw, all_days)
                 met_ch.append(z_met[:, self.rows, self.cols])
-            met_arr = np.stack(met_ch, axis=-1).astype(np.float32)  # (T, N_pix, 4)
+            met_arr = np.stack(met_ch, axis=-1).astype(np.float32)
             np.nan_to_num(met_arr, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-            self.hist_daily[:, :, -4:] = met_arr
+            self.hist_daily[:, :, -len(met_vars) :] = met_arr
             self.met_daily = met_arr
-        else:
-            self.met_daily = None
+
+            if ds.stage == "s3" and self.n_refs > 0:
+                self.s3_rolling = ds.mode in ("rolling", "rolling_daily_12z_12_36h")
+                self.nwp_first_init = int(self.refs.min()) - 5
+                last_init = (
+                    int(self.refs.max()) - (1 if self.s3_rolling else 5)
+                    if self.lead0
+                    else int(self.refs.max())
+                )
+                n_init = last_init - self.nwp_first_init + 1
+                n_leads = (1 if self.s3_rolling else 5) if self.lead0 else self.horizon
+                nwp_pix = np.full((n_init, n_leads, self.n_pixels, 5), np.nan, dtype=np.float32)
+                init_days = np.arange(self.nwp_first_init, last_init + 1, dtype=np.int32)
+                nwp_vars = ("log_tp", "t2m", "d2m", ds.schema.rad_mode, "log_tp_3x3")
+                for lead_idx in range(n_leads):
+                    lead = lead_idx + 1
+                    valid_days = init_days + lead
+                    in_bounds = valid_days < t_total
+                    if not in_bounds.any():
+                        continue
+                    v_days = valid_days[in_bounds]
+                    tp_slab = None
+                    for ch_i, var in enumerate(nwp_vars):
+                        if var in ("log_tp", "log_tp_3x3"):
+                            if tp_slab is None:
+                                if "tp" in ds._nwp_cache:
+                                    off = self.nwp_first_init - ds._first_init
+                                    tp_slab = ds._nwp_cache["tp"][off : off + n_init, lead_idx]
+                                else:
+                                    tp_slab = ds.nwp["nwp_tp"][
+                                        self.nwp_first_init : last_init + 1, lead_idx
+                                    ]
+                            raw_nwp = log_rain(tp_slab[in_bounds], var.endswith("3x3"), land=ds.land)
+                        else:
+                            if var in ds._nwp_cache:
+                                off = self.nwp_first_init - ds._first_init
+                                raw_nwp = ds._nwp_cache[var][off : off + n_init, lead_idx][in_bounds]
+                            else:
+                                raw_nwp = ds.nwp["nwp_" + var][
+                                    self.nwp_first_init : last_init + 1, lead_idx
+                                ][in_bounds]
+                        z_nwp = ds._z(f"nwp_{var}/lead_{lead}", raw_nwp, v_days)
+                        nwp_pix[in_bounds, lead_idx, :, ch_i] = z_nwp[:, self.rows, self.cols]
+                if not self.lead0 and ds.split == "train" and ds.mask_missing_nwp:
+                    if ds.schema.fut_met_enabled:
+                        self.nwp_fut_missing = ~np.isfinite(nwp_pix).all(axis=-1)
+                np.nan_to_num(nwp_pix, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                self.nwp_pix = nwp_pix
+
+                if ds.swap:
+                    self.swap_start = int(self.refs.min()) - 4
+                    swap_end = int(self.refs.max())
+                    swap_days = np.arange(self.swap_start, swap_end + 1, dtype=np.int32)
+                    tp_sub = raw_tp_era5[self.swap_start : swap_end + 1]
+                    tp1 = log_rain(tp_sub, False, land=ds.land)
+                    tp3 = log_rain(tp_sub, True, land=ds.land)
+                    if self.s3_rolling:
+                        s1 = ds._z("nwp_log_tp/lead_1", tp1, swap_days)[:, self.rows, self.cols]
+                        s3 = ds._z("nwp_log_tp_3x3/lead_1", tp3, swap_days)[:, self.rows, self.cols]
+                        sr = np.stack([s1, s3], axis=-1).astype(np.float32)
+                    else:
+                        sr = np.empty((5, len(swap_days), self.n_pixels, 2), dtype=np.float32)
+                        for lead_idx in range(5):
+                            lead = lead_idx + 1
+                            sr[lead_idx, :, :, 0] = ds._z(f"nwp_log_tp/lead_{lead}", tp1, swap_days)[
+                                :, self.rows, self.cols
+                            ]
+                            sr[lead_idx, :, :, 1] = ds._z(
+                                f"nwp_log_tp_3x3/lead_{lead}", tp3, swap_days
+                            )[:, self.rows, self.cols]
+                    np.nan_to_num(sr, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                    self.swap_rain = sr
+
+                lag5_ch = []
+                for layer in ("surf", "shal", "root"):
+                    key = "era5_sm_" + layer
+                    z_l = ds._z(key, ds.targets[key][:], all_days, clip=True)
+                    lag5_ch.append(z_l[:, self.rows, self.cols])
+                lag5 = np.stack(lag5_ch, axis=-1).astype(np.float32)
+                np.nan_to_num(lag5, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                self.lag5_sm_daily = lag5
 
         # Zero closed satellite slots in hist_daily once
         z_hist = ds.schema.zeroed_hist_indices()
         if z_hist:
             self.hist_daily[:, :, list(z_hist)] = 0.0
         np.nan_to_num(self.hist_daily, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        self._zero_fut = list(ds.schema.zeroed_fut_indices())
 
         # 3. Static features on active pixels + precomputed daily sin/cos DOY
         static_phys = np.stack([a[self.rows, self.cols] for a in ds.static_z], axis=-1).astype(
@@ -389,6 +512,61 @@ class FastPixelTensorCache:
         ]
         self.y_daily = z_y.astype(np.float32)
         _ = ZSCORE_CLIP
+
+    def _fill_latency_sats_date(self, x_hist, ref: int) -> None:
+        import numpy as np
+
+        max_age = self.max_age
+        inv_age = 1.0 / float(max_age)
+        for offset, latency, enc_pix, d_pix, d3_pix in self.latency_sats:
+            n_masked = min(latency, self.hist_len)
+            n_unmasked = self.hist_len - n_masked
+            if n_unmasked > 0:
+                u0 = ref - self.hist_len + 1
+                x_hist[:, :n_unmasked, offset : offset + 5] = enc_pix[
+                    u0 : u0 + n_unmasked
+                ].transpose(1, 0, 2)
+            t_cut = ref - latency
+            x_hist[:, n_unmasked:, offset : offset + 5] = 0.0
+            ks = np.arange(latency - n_masked + 1, latency + 1, dtype=np.int16)
+            if t_cut >= 0:
+                base = enc_pix[t_cut]  # (N_pix, 5)
+                d_k = d_pix[t_cut][:, None] + ks[None, :]
+                d3_k = d3_pix[t_cut][:, None] + ks[None, :]
+                x_hist[:, n_unmasked:, offset] = np.where(d_k <= max_age, base[:, None, 0], 0.0)
+                x_hist[:, n_unmasked:, offset + 2] = np.minimum(d_k, max_age).astype(np.float32) * inv_age
+                x_hist[:, n_unmasked:, offset + 3] = np.where(
+                    d3_k <= max_age, base[:, None, 3], 0.0
+                )
+            else:
+                x_hist[:, n_unmasked:, offset + 2] = 1.0
+
+    def _fill_latency_sats_batch(self, x_hist, r_b, p_b) -> None:
+        import numpy as np
+
+        max_age = self.max_age
+        inv_age = 1.0 / float(max_age)
+        for offset, latency, enc_pix, d_pix, d3_pix in self.latency_sats:
+            n_masked = min(latency, self.hist_len)
+            n_unmasked = self.hist_len - n_masked
+            if n_unmasked > 0:
+                u_off = np.arange(-self.hist_len + 1, -self.hist_len + 1 + n_unmasked, dtype=np.int32)
+                x_hist[:, :n_unmasked, offset : offset + 5] = enc_pix[
+                    r_b[:, None] + u_off[None, :], p_b[:, None], :
+                ]
+            t_cut = r_b - latency
+            valid_cut = t_cut >= 0
+            safe_cut = np.maximum(t_cut, 0)
+            base = enc_pix[safe_cut, p_b]  # (B, 5)
+            d0 = np.where(valid_cut, d_pix[safe_cut, p_b], max_age + 1)
+            d30 = np.where(valid_cut, d3_pix[safe_cut, p_b], max_age + 1)
+            ks = np.arange(latency - n_masked + 1, latency + 1, dtype=np.int16)
+            d_k = d0[:, None] + ks[None, :]
+            d3_k = d30[:, None] + ks[None, :]
+            x_hist[:, n_unmasked:, offset : offset + 5] = 0.0
+            x_hist[:, n_unmasked:, offset] = np.where(d_k <= max_age, base[:, None, 0], 0.0)
+            x_hist[:, n_unmasked:, offset + 2] = np.minimum(d_k, max_age).astype(np.float32) * inv_age
+            x_hist[:, n_unmasked:, offset + 3] = np.where(d3_k <= max_age, base[:, None, 3], 0.0)
 
     def get_date_batch(self, ref: int):
         """Return `(x_hist, x_fut, x_static, y)` for ALL active pixels on one `ref` date."""
@@ -414,9 +592,31 @@ class FastPixelTensorCache:
         x_hist = np.ascontiguousarray(
             self.hist_daily[h_sl].transpose(1, 0, 2)
         )  # (N_pix, T_in, C_h)
+        if self.latency_sats:
+            self._fill_latency_sats_date(x_hist, ref)
 
         doy_rep = np.broadcast_to(self.doy_sc[ref][None, :], (self.n_pixels, 2))
-        x_static = np.concatenate([self.static_phys, doy_rep], axis=-1).astype(np.float32)
+        if self.ds.stage == "s3":
+            x_static = np.concatenate(
+                [self.static_phys, doy_rep, self.lag5_sm_daily[ref - 5]], axis=-1
+            ).astype(np.float32)
+            if self.s3_rolling:
+                i0 = ref - 5 - self.nwp_first_init
+                x_hist[:, -5:, -5:] = self.nwp_pix[i0 : i0 + 5, 0].transpose(1, 0, 2)
+                if self.swap_rain is not None:
+                    d0 = ref - 4 - self.swap_start
+                    x_hist[:, -5:, -5] = self.swap_rain[d0 : d0 + 5, :, 0].T
+                    x_hist[:, -5:, -1] = self.swap_rain[d0 : d0 + 5, :, 1].T
+            else:
+                x_hist[:, -5:, -5:] = self.nwp_pix[ref - 5 - self.nwp_first_init, :5].transpose(
+                    1, 0, 2
+                )
+                if self.swap_rain is not None:
+                    d_arr = (ref - 4 - self.swap_start) + self._s3_h5_leads
+                    x_hist[:, -5:, -5] = self.swap_rain[self._s3_h5_leads, d_arr, :, 0].T
+                    x_hist[:, -5:, -1] = self.swap_rain[self._s3_h5_leads, d_arr, :, 1].T
+        else:
+            x_static = np.concatenate([self.static_phys, doy_rep], axis=-1).astype(np.float32)
 
         n_fut_ch = len(self.ds.schema.fut_channels)
         x_fut = np.zeros((self.n_pixels, self.horizon, n_fut_ch), dtype=np.float32)
@@ -426,11 +626,24 @@ class FastPixelTensorCache:
                 x_fut[:, :, :4] = self.met_daily[f_sl].transpose(1, 0, 2)
             x_fut[:, :, 4] = self.lead_norm[None, :]
             x_fut[:, :, 5:7] = self.doy_sc[f_sl][None, :, :]
+        elif self.ds.stage == "s3" and not self.lead0:
+            f_sl = slice(ref + 1, ref + 1 + self.horizon)
+            if self.ds.schema.fut_met_enabled:
+                x_fut[:, :, :5] = self.nwp_pix[
+                    ref - self.nwp_first_init, : self.horizon
+                ].transpose(1, 0, 2)
+            x_fut[:, :, 5] = self.lead_norm[None, :]
+            x_fut[:, :, 6:8] = self.doy_sc[f_sl][None, :, :]
+        if self._zero_fut:
+            x_fut[:, :, self._zero_fut] = 0.0
 
         if self.lead0:
             y = self.y_daily[ref : ref + 1].T.copy()  # (N_pix, 1)
         else:
             y = self.y_daily[ref + 1 : ref + 1 + self.horizon].T.copy()  # (N_pix, H)
+            if self.nwp_fut_missing is not None:
+                miss = self.nwp_fut_missing[ref - self.nwp_first_init, : self.horizon].T
+                y[miss] = np.nan
         return x_hist, x_fut, x_static, y
 
     def sample_epoch_batches(self, max_samples: int, batch_size: int, rng):
@@ -458,7 +671,36 @@ class FastPixelTensorCache:
 
                 h_t = r_b[:, None] + h_offsets[None, :]
                 x_hist = self.hist_daily[h_t, p_b[:, None], :]
-                x_static = np.concatenate([self.static_phys[p_b], self.doy_sc[r_b]], axis=-1)
+                if self.latency_sats:
+                    self._fill_latency_sats_batch(x_hist, r_b, p_b)
+
+                if self.ds.stage == "s3":
+                    x_static = np.concatenate(
+                        [self.static_phys[p_b], self.doy_sc[r_b], self.lag5_sm_daily[r_b - 5, p_b]],
+                        axis=-1,
+                    )
+                    if self.s3_rolling:
+                        init_t = (r_b - self.nwp_first_init)[:, None] + self._s3_roll_offsets[None, :]
+                        x_hist[:, -5:, -5:] = self.nwp_pix[init_t, 0, p_b[:, None], :]
+                        if self.swap_rain is not None:
+                            d_t = (r_b - self.swap_start)[:, None] + self._s3_swap_offsets[None, :]
+                            x_hist[:, -5:, -5] = self.swap_rain[d_t, p_b[:, None], 0]
+                            x_hist[:, -5:, -1] = self.swap_rain[d_t, p_b[:, None], 1]
+                    else:
+                        init_i = (r_b - 5 - self.nwp_first_init)[:, None]
+                        x_hist[:, -5:, -5:] = self.nwp_pix[
+                            init_i, self._s3_h5_leads[None, :], p_b[:, None], :
+                        ]
+                        if self.swap_rain is not None:
+                            d_t = (r_b - self.swap_start)[:, None] + self._s3_swap_offsets[None, :]
+                            x_hist[:, -5:, -5] = self.swap_rain[
+                                self._s3_h5_leads[None, :], d_t, p_b[:, None], 0
+                            ]
+                            x_hist[:, -5:, -1] = self.swap_rain[
+                                self._s3_h5_leads[None, :], d_t, p_b[:, None], 1
+                            ]
+                else:
+                    x_static = np.concatenate([self.static_phys[p_b], self.doy_sc[r_b]], axis=-1)
 
                 x_fut = np.zeros((bsz, self.horizon, n_fut_ch), dtype=np.float32)
                 if self.ds.stage == "s2" and not self.lead0:
@@ -467,12 +709,32 @@ class FastPixelTensorCache:
                         x_fut[:, :, :4] = self.met_daily[f_t, p_b[:, None], :]
                     x_fut[:, :, 4] = self.lead_norm[None, :]
                     x_fut[:, :, 5:7] = self.doy_sc[f_t]
+                elif self.ds.stage == "s3" and not self.lead0:
+                    f_t = r_b[:, None] + f_offsets[None, :]
+                    if self.ds.schema.fut_met_enabled:
+                        x_fut[:, :, :5] = self.nwp_pix[
+                            (r_b - self.nwp_first_init)[:, None],
+                            self._s3_f_leads[None, :],
+                            p_b[:, None],
+                            :,
+                        ]
+                    x_fut[:, :, 5] = self.lead_norm[None, :]
+                    x_fut[:, :, 6:8] = self.doy_sc[f_t]
+                if self._zero_fut:
+                    x_fut[:, :, self._zero_fut] = 0.0
 
                 if self.lead0:
                     y = self.y_daily[r_b, p_b][:, None]
                 else:
                     f_t = r_b[:, None] + f_offsets[None, :]
                     y = self.y_daily[f_t, p_b[:, None]]
+                    if self.nwp_fut_missing is not None:
+                        miss = self.nwp_fut_missing[
+                            (r_b - self.nwp_first_init)[:, None],
+                            self._s3_f_leads[None, :],
+                            p_b[:, None],
+                        ]
+                        y = np.where(miss, np.nan, y)
                 yield x_hist, x_fut, x_static, y
         else:
             # Date-grouped streaming for Stage 3 / non-zero latency: compute each ref once per epoch

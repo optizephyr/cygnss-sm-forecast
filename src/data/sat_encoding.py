@@ -19,8 +19,13 @@ def encode_satellite_5ch(
     valid_land_mask,
     max_age_days: int = SAT_MAX_AGE_DAYS,
     exclude_center_3x3: bool = False,
+    return_state: bool = False,
 ):
-    """Encode `(T, H, W)` standardized anomaly (NaN = missing) into `(T, 5, H, W)` float32."""
+    """Encode `(T, H, W)` standardized anomaly (NaN = missing) into `(T, 5, H, W)` float32.
+
+    When `return_state=True`, also return `(days_since_all, days_since3_all)` of shape `(T, H, W)`
+    int16 so callers can reconstruct any fixed-calendar release latency in O(latency) time.
+    """
     import numpy as np
 
     arr = np.asarray(z_anom, dtype=np.float32)
@@ -36,6 +41,9 @@ def encode_satellite_5ch(
     age_ch = np.ones((t_len, h, w), dtype=np.float32)
     val3_ch = np.zeros((t_len, h, w), dtype=np.float32)
     frac3_ch = np.zeros((t_len, h, w), dtype=np.float32)
+    if return_state:
+        days_since_all = np.empty((t_len, h, w), dtype=np.int16)
+        days_since3_all = np.empty((t_len, h, w), dtype=np.int16)
 
     offsets = [
         (dr, dc)
@@ -82,8 +90,14 @@ def encode_satellite_5ch(
         last_val3 = np.where(has3, mean3, last_val3)
         val3_ch[t] = np.where(days_since3 <= max_age_days, last_val3, 0.0)
         frac3_ch[t] = np.where(land_3x3_count > 0.0, cnt3 / np.maximum(land_3x3_count, 1.0), 0.0)
+        if return_state:
+            days_since_all[t] = days_since
+            days_since3_all[t] = days_since3
 
-    return np.stack([val_ch, mask_ch, age_ch, val3_ch, frac3_ch], axis=1).astype(np.float32)
+    enc = np.stack([val_ch, mask_ch, age_ch, val3_ch, frac3_ch], axis=1).astype(np.float32)
+    if return_state:
+        return enc, days_since_all, days_since3_all
+    return enc
 
 
 def mask_for_release_latency(

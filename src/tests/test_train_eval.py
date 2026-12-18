@@ -97,23 +97,98 @@ def mini_region(tmp_path, monkeypatch):
     _add_stat("met_log_tp", std_val=1.0)
     _add_stat("met_log_tp_3x3", std_val=1.0)
 
+    n_store = _make_store("nwp_daily")
+    n_store.attrs.update(init_utc_hour=12, rad_mode="ssrd")
+    n_store.array("lead", np.arange(1, 11, dtype="i4"))
+    for k, base in (("nwp_tp", 1.5), ("nwp_t2m", 291.0), ("nwp_d2m", 281.0), ("nwp_ssrd", 195.0)):
+        arr = (base + 0.5 * rng.standard_normal((n_days, 10, *shape))).astype("f4")
+        if k == "nwp_tp":
+            arr = np.maximum(arr, 0.0)
+        else:
+            # Inject missing NWP on a few train/val days to exercise mask_missing_nwp
+            arr[20, 3, :, :] = np.nan
+            arr[1900, 7, :, :] = np.nan
+        n_store.array(k, arr)
+    for var, std_val in (
+        ("nwp_log_tp", 1.0),
+        ("nwp_log_tp_3x3", 1.0),
+        ("nwp_t2m", 5.0),
+        ("nwp_d2m", 5.0),
+        ("nwp_ssrd", 5.0),
+    ):
+        for lead in range(1, 11):
+            _add_stat(f"{var}/lead_{lead}", std_val=std_val)
+
     zarr.consolidate_metadata(stats.store)
     return region, tmp_path / "runs"
 
 
 def test_fast_cache_matches_pixel_dataset_bit_for_bit(mini_region):
     region, _ = mini_region
-    for stage, group in (("s1", "g4_cyg_smap"), ("s2", "e3a_smap_nofut"), ("s2", "g4_cyg_smap")):
-        ds = PixelSequenceDataset(region, stage, group, "val", depth="surf")
+    cases = [
+        ("s1", "g4_cyg_smap", "val", {}),
+        ("s1", "g4_cyg_smap", "val", {"hist_len": 7, "latencies": {"cyg": 7, "smap": 2}}),
+        ("s2", "e3a_smap_nofut", "val", {}),
+        ("s2", "g4_cyg_smap", "val", {"latencies": {"cyg": 3, "smap": 1}}),
+        (
+            "s3",
+            "rt3_cyg_smap",
+            "train",
+            {"latencies": {"cyg": 5, "smap": 2}, "hist_met_mode": "fixed_old_12z_12_132h"},
+        ),
+        (
+            "s3",
+            "rt3_cyg_smap",
+            "val",
+            {
+                "latencies": {"cyg": 4, "smap": 1},
+                "hist_met_mode": "rolling_daily_12z_12_36h",
+                "swap_rain": True,
+                "max_age_days": 14,
+            },
+        ),
+        (
+            "s3",
+            "rt3_cyg_smap",
+            "val",
+            {"latencies": {"cyg": 6, "smap": 0}, "hist_met_mode": "fixed", "swap_rain": True},
+        ),
+        (
+            "s3",
+            "rt3_cyg_smap",
+            "val",
+            {"latencies": {"cyg": 2, "smap": 1}, "hist_met_mode": "fixed", "lead0": True},
+        ),
+        (
+            "s3",
+            "rt0_nosat",
+            "val",
+            {"hist_met_mode": "rolling", "lead0": True},
+        ),
+    ]
+    for stage, group, split, kw in cases:
+        ds = PixelSequenceDataset(region, stage, group, split, depth="surf", **kw)
         cache = FastPixelTensorCache(ds)
-        for day_i in (0, 5, len(ds.refs) - 1):
+        assert cache.fast_mode is True
+        check_days = sorted({0, min(5, len(ds.refs) - 1), len(ds.refs) - 1})
+        if split == "train" and 20 in ds.refs:
+            check_days.append(ds.refs.index(20))
+        for day_i in check_days:
             xh_b, xf_b, xs_b, y_b = cache.get_date_batch(int(ds.refs[day_i]))
             for pix_i in (0, len(ds.pixels) // 2, len(ds.pixels) - 1):
                 h, f, s, y = ds[day_i * len(ds.pixels) + pix_i]
-                np.testing.assert_allclose(xh_b[pix_i], h, rtol=0, atol=1e-6)
-                np.testing.assert_allclose(xf_b[pix_i], f, rtol=0, atol=1e-6)
-                np.testing.assert_allclose(xs_b[pix_i], s, rtol=0, atol=1e-6)
-                np.testing.assert_allclose(y_b[pix_i], y, rtol=0, atol=1e-6)
+                np.testing.assert_allclose(xh_b[pix_i], h, rtol=0, atol=1e-6, equal_nan=True)
+                np.testing.assert_allclose(xf_b[pix_i], f, rtol=0, atol=1e-6, equal_nan=True)
+                np.testing.assert_allclose(xs_b[pix_i], s, rtol=0, atol=1e-6, equal_nan=True)
+                np.testing.assert_allclose(y_b[pix_i], y, rtol=0, atol=1e-6, equal_nan=True)
+        # Also verify sample_epoch_batches yields tensors matching get_date_batch shapes & finiteness
+        rng = np.random.default_rng(123)
+        xb_h, xb_f, xb_s, xb_y = next(cache.sample_epoch_batches(64, 32, rng))
+        assert xb_h.shape == (32, ds.hist_len, len(ds.schema.hist_channels))
+        assert xb_f.shape == (32, ds.horizon, len(ds.schema.fut_channels))
+        assert xb_s.shape == (32, 12 if stage == "s3" else 9)
+        assert xb_y.shape == (32, 1 if ds.lead0 else ds.horizon)
+        assert np.isfinite(xb_h).all() and np.isfinite(xb_f).all() and np.isfinite(xb_s).all()
 
 
 def test_param_count_contracts():
